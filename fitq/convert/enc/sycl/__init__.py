@@ -36,12 +36,14 @@ STAMP = "BUILT.json"
 # Exact IEEE-754 build flags required for bit-exact tie-breaking and NaN/Inf refusal.
 SYCL_CFLAGS = [
     "-std=c++20", "-O3", "-fno-fast-math", "-ffp-model=precise", "-ffp-contract=off",
+    "-fsycl-device-code-split=per_kernel",
     "-Wno-overriding-option",
 ]
 
-# logical encoder name -> (pybind11 module name, .sycl source, tuple of extra shaders)
+# logical encoder name -> (pybind11 module name, .sycl source, tuple of extra shaders/headers)
 SYCL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "fitq2_enc": ("fitq2_enc_xpu", "fitq2_viterbi_xpu.sycl", ()),
+    "fitq2_v4_fused": ("fitq2_v4_fused_xpu", "fitq2_v4_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
 }
 
 ALL_SYCL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = SYCL_KERNELS
@@ -172,6 +174,17 @@ def _compile_extension(name: str, output_path: Path):
         if icpx_dir not in parts:
             os.environ["PATH"] = icpx_dir + (os.pathsep + old_path if old_path else "")
             added_path = True
+    # Default to universal spir64 SPIR-V JIT unless the caller explicitly requests AOT targets via
+    # TORCH_XPU_ARCH_LIST; otherwise PyTorch invokes ocloc AOT for 9+ unrelated Intel GPU gens.
+    had_arch_env = "TORCH_XPU_ARCH_LIST" in os.environ
+    old_arch_env = os.environ.get("TORCH_XPU_ARCH_LIST")
+    if not had_arch_env:
+        os.environ["TORCH_XPU_ARCH_LIST"] = ""
+    dlink_flags = getattr(cpp_extension, "_SYCL_DLINK_FLAGS", None)
+    added_split_dlink = False
+    if isinstance(dlink_flags, list) and "-fsycl-device-code-split=per_kernel" not in dlink_flags:
+        dlink_flags.append("-fsycl-device-code-split=per_kernel")
+        added_split_dlink = True
     try:
         return cpp_extension.load(
             name=mod,
@@ -184,6 +197,16 @@ def _compile_extension(name: str, output_path: Path):
     except Exception as exc:
         raise RuntimeError(f"SYCL encoder {name} ({sycl_name}) compile failed:\n{exc}") from exc
     finally:
+        if added_split_dlink:
+            try:
+                dlink_flags.remove("-fsycl-device-code-split=per_kernel")
+            except ValueError:
+                pass
+        if not had_arch_env:
+            if old_arch_env is None:
+                os.environ.pop("TORCH_XPU_ARCH_LIST", None)
+            else:
+                os.environ["TORCH_XPU_ARCH_LIST"] = old_arch_env
         if added_path:
             if old_path is None:
                 os.environ.pop("PATH", None)
