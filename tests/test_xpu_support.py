@@ -347,23 +347,31 @@ def test_cholesky_xpu_routing_threshold_and_normalize(monkeypatch):
 def test_build_xpu_backend_delegates_to_sycl(monkeypatch, tmp_path):
     _fake_xpu_build(monkeypatch, available=True)
     assert cuda_build.is_xpu() is True
-    assert cuda_build.runtime_kernels() == ["fitq2_enc"]
+    expected = ["fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"]
+    assert cuda_build.runtime_kernels() == expected
     srcs = cuda_build.sources()
-    assert "fitq2_viterbi_xpu.sycl" in srcs and len(srcs["fitq2_viterbi_xpu.sycl"]) == 64
+    for fname in ("fitq2_viterbi_xpu.sycl", "fitq2_v16_fused_xpu.sycl",
+                  "fitq2_v8_fused_xpu.sycl", "fitq2_v4_fused_xpu.sycl", "fitq2_common_xpu.hpp"):
+        assert fname in srcs and len(srcs[fname]) == 64
 
     from fitq.convert.enc import sycl
     from fitq.convert.enc.sycl import build as sycl_build
 
     built: list = []
     monkeypatch.setattr(sycl, "load_sycl", lambda name: built.append(name))
-    monkeypatch.setattr(cuda_build, "missing_kernels", lambda names=None, arch=None: ["fitq2_enc"])
-    assert cuda_build.prebuild_missing() == ["fitq2_enc"]
-    assert built == ["fitq2_enc"]
+    monkeypatch.setattr(cuda_build, "missing_kernels", lambda names=None, arch=None: list(expected))
+    assert cuda_build.prebuild_missing() == expected
+    assert built == expected
 
     argv_seen: list = []
     monkeypatch.setattr(sycl_build, "main", lambda argv=None: argv_seen.append(list(argv or [])) or 0)
     assert cuda_build.main([]) == 0
-    assert argv_seen == [["--kernel", "fitq2_enc"]]
+    assert argv_seen == [[
+        "--kernel", "fitq2_enc",
+        "--kernel", "fitq2_v16_fused",
+        "--kernel", "fitq2_v8_fused",
+        "--kernel", "fitq2_v4_fused",
+    ]]
 
 
 def test_build_prebuild_child_env_hides_gpus(monkeypatch):
@@ -482,7 +490,8 @@ def test_xpu_preflight_uses_icpx_and_sycl_cache(monkeypatch, tmp_path):
     bdir.mkdir()
     monkeypatch.setattr(sycl, "build_dir", lambda name: bdir)
 
-    assert fq_preflight.needed_cuda_extensions({"fitq_format": "2.0"}, (8, 0)) == ["fitq2_enc"]
+    expected_xpu = ["fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"]
+    assert fq_preflight.needed_cuda_extensions({"fitq_format": "2.0"}, (8, 0)) == expected_xpu
     assert fq_preflight.extensions_cached({"fitq_format": "2.0"}, (8, 0)) is False
     meta = fq_preflight.check_cuda_preflight(
         plan={"fitq_format": "2.0"}, selected_arch=None, run_nvcc_probe=True,
@@ -492,7 +501,9 @@ def test_xpu_preflight_uses_icpx_and_sycl_cache(monkeypatch, tmp_path):
     assert meta["sycl_cached"] is False
     assert "2026.1.1" in (meta["icpx"] or "")
 
-    (bdir / "fitq2_enc_xpu.so").write_bytes(b"fake")
+    for kname in expected_xpu:
+        mod = sycl.SYCL_KERNELS[kname][0]
+        (bdir / f"{mod}.so").write_bytes(b"fake")
     (bdir / sycl.STAMP).write_text(json.dumps(sycl.stamp()), encoding="utf-8")
     assert fq_preflight.extensions_cached({"fitq_format": "2.0"}, (8, 0)) is True
     meta2 = fq_preflight.check_cuda_preflight(plan={"fitq_format": "2.0"}, selected_arch=None)

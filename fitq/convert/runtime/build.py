@@ -109,9 +109,11 @@ def kernel_entry(name: str) -> tuple:
 
 
 def runtime_kernels() -> list[str]:
-    """Names of KERNELS supported on the active backend (filters CUDA-only kernels on HIP)."""
+    """Names of KERNELS supported on the active backend (filters CUDA-only kernels on HIP/XPU)."""
     if is_xpu():
-        return ["fitq2_enc"]
+        from fitq.convert.enc import sycl
+
+        return list(sycl.SYCL_KERNELS)
     if is_hip():
         return [n for n in KERNELS if n not in CUDA_ONLY_KERNELS]
     return list(KERNELS)

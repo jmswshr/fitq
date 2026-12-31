@@ -464,6 +464,7 @@ struct alignas(16) FixedV4 {
   unsigned umin, umax, umax_sel, ub, anc_min, anc_max;
   uint32_t raw_cap_u, raw_cap_s;
   int raw_cap_on, nsteps;
+  int sg_bcast[16];
 };
 
 template <int QMODE, int KS_C, int KM_V, int HT_N_V, int BUF_UNIQ_V, int NT>
@@ -1796,9 +1797,7 @@ struct V4Engine {
 
     #pragma unroll 1
     while (true) {
-      int task = 0;
-      if (sf_elect_one()) task = sf_smem_atomic_add_s32(&F->next, 1);
-      task = shfl_sync(FULL, task, 0);
+      const int task = fitq2_sg_atomic_add_s32(sg(), &F->next, 1, F->sg_bcast);
       if (task >= n_tasks) break;
 
       int w_loc, half;
@@ -2486,9 +2485,7 @@ struct V4Engine {
       if (any_sync(FULL, local_tie)) { if (sf_elect_one()) sf_smem_red_or_u32(&F->has_tie, 1u); }
 
       if (w_tot > 0) {
-        int base = 0;
-        if (sf_elect_one()) base = sf_smem_atomic_add_s32(&F->cnt, w_tot);
-        base = shfl_sync(FULL, base, 0);
+        const int base = fitq2_sg_atomic_add_s32(sg(), &F->cnt, w_tot, F->sg_bcast);
         int off_b = base;
         #pragma unroll
         for (int k = 0; k < K_DEDUP; k++) {
@@ -2660,9 +2657,7 @@ struct V4Engine {
           }
           const unsigned bm = ballot_sync(FULL, emit);
           if (bm) {
-            int base = 0;
-            if (sf_elect_one()) base = sf_smem_atomic_add_s32(&F->cnt, fitq2_popc(bm));
-            base = shfl_sync(FULL, base, 0);
+            const int base = fitq2_sg_atomic_add_s32(sg(), &F->cnt, fitq2_popc(bm), F->sg_bcast);
             if (emit) {
               const int out_i = base + fitq2_popc(bm & lt);
               if (out_i < BUF_UNIQ_V) {
@@ -3098,9 +3093,7 @@ struct V4Engine {
         }
         const unsigned bb = ballot_sync(FULL, sel);
         if (bb) {
-          int bw = 0;
-          if (sf_elect_one()) bw = sf_smem_atomic_add_s32(&F->ecur, fitq2_popc(bb));
-          bw = shfl_sync(FULL, bw, 0);
+          const int bw = fitq2_sg_atomic_add_s32(sg(), &F->ecur, fitq2_popc(bb), F->sg_bcast);
           if (sel) {
             const int k = bw + fitq2_popc(bb & lt);
             if (k < K) {

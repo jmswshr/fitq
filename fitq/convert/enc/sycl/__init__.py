@@ -2,10 +2,12 @@
 # Copyright 2026 Morrowmake
 """Intel XPU (SYCL / DPC++) trellis encoder backend for FITQ 2.0 (PyTorch XPU).
 
-Provides the unified XPU FITQ 2.0 encoder/decoder extension (``fitq2_enc``, covering all
-FITQ 2.0 ``fq`` codes). Extensions are compiled on demand with ``icpx -fsycl`` through
+Provides the unified XPU FITQ 2.0 reference encoder/decoder (``fitq2_enc``) and compact
+(<= 48 KiB SLM) fused persistent-WG Wave32 DP4A Viterbi + LDLQ encoders
+(``fitq2_v16_fused``, ``fitq2_v8_fused``, ``fitq2_v4_fused``) covering all FITQ 2.0 ``fq``
+codes. Extensions are compiled on demand with ``icpx -fsycl`` through
 ``torch.utils.cpp_extension`` into a writable cache directory keyed by the SHA-256 of the
-SYCL source and build flags, or prebuilt ahead of time with::
+SYCL sources and build flags, or prebuilt ahead of time with::
 
     python -m fitq.convert.enc.sycl.build
 """
@@ -43,9 +45,9 @@ SYCL_CFLAGS = [
 # logical encoder name -> (pybind11 module name, .sycl source, tuple of extra shaders/headers)
 SYCL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "fitq2_enc": ("fitq2_enc_xpu", "fitq2_viterbi_xpu.sycl", ()),
-    "fitq2_v4_fused": ("fitq2_v4_fused_xpu", "fitq2_v4_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
-    "fitq2_v8_fused": ("fitq2_v8_fused_xpu", "fitq2_v8_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
     "fitq2_v16_fused": ("fitq2_v16_fused_xpu", "fitq2_v16_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+    "fitq2_v8_fused": ("fitq2_v8_fused_xpu", "fitq2_v8_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+    "fitq2_v4_fused": ("fitq2_v4_fused_xpu", "fitq2_v4_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
 }
 
 ALL_SYCL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = SYCL_KERNELS

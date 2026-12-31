@@ -32,35 +32,55 @@ def test_coarse_table_bounds_and_low_bytes(name):
 
 
 def test_sycl_backend_registry_flags_and_source_audit():
-    assert "fitq2_enc" in sycl.SYCL_KERNELS
-    mod, source, extra = sycl.SYCL_KERNELS["fitq2_enc"]
-    assert mod == "fitq2_enc_xpu"
-    assert source == "fitq2_viterbi_xpu.sycl"
-    assert extra == ()
-    assert set(sycl.sycl_sources()) == {"fitq2_viterbi_xpu.sycl"}
-    assert len(sycl.kernel_hash("fitq2_enc")) == 64
+    expected_kernels = {
+        "fitq2_enc": ("fitq2_enc_xpu", "fitq2_viterbi_xpu.sycl", ()),
+        "fitq2_v16_fused": ("fitq2_v16_fused_xpu", "fitq2_v16_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+        "fitq2_v8_fused": ("fitq2_v8_fused_xpu", "fitq2_v8_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+        "fitq2_v4_fused": ("fitq2_v4_fused_xpu", "fitq2_v4_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+    }
+    assert list(sycl.SYCL_KERNELS.keys()) == list(expected_kernels.keys())
+    for kname, expected in expected_kernels.items():
+        assert sycl.SYCL_KERNELS[kname] == expected
+        assert len(sycl.kernel_hash(kname)) == 64
+    assert set(sycl.sycl_sources()) == {
+        "fitq2_common_xpu.hpp",
+        "fitq2_viterbi_xpu.sycl",
+        "fitq2_v16_fused_xpu.sycl",
+        "fitq2_v8_fused_xpu.sycl",
+        "fitq2_v4_fused_xpu.sycl",
+    }
     assert set(sycl.stamp()) >= {"torch", "python", "machine", "icpx"}
     assert sycl.cache_root().name == "sycl"
     assert sycl.SYCL_CFLAGS == [
         "-std=c++20", "-O3", "-fno-fast-math", "-ffp-model=precise", "-ffp-contract=off",
+        "-fsycl-device-code-split=per_kernel",
         "-Wno-overriding-option",
     ]
 
-    src = (sycl.HERE / source).read_text(encoding="utf-8")
-    for token in ("__syncthreads", "__shared__", "__fadd_rn", "__float_as_uint",
-                  "cudaStream_t", "CUDAGuard", "<<<"):
-        assert token not in src, f"CUDA-only symbol {token!r} left in SYCL source"
+    for fname in sycl.sycl_sources():
+        src = (sycl.HERE / fname).read_text(encoding="utf-8")
+        for token in ("__syncthreads", "__shared__", "__fadd_rn", "__float_as_uint",
+                      "cudaStream_t", "CUDAGuard", "<<<", "XPUGuard"):
+            assert token not in src, f"CUDA-only/invalid symbol {token!r} left in SYCL file {fname}"
+
+    ref_src = (sycl.HERE / "fitq2_viterbi_xpu.sycl").read_text(encoding="utf-8")
     for token in ("struct Fitq2ViterbiPassKernel", "struct Fitq2MergeBestKernel",
                   "struct Fitq2DecodeKernel", "sycl::group_barrier", "sycl::local_accessor",
                   "sycl::bit_cast", "PYBIND11_MODULE", "fitq2_enc_xpu.encode_tiles",
                   "fitq2_enc_xpu.decode", "0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u",
-                  "0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u"):
-        assert token in src, f"missing expected SYCL source token {token!r}"
-    for token in ("c10/core/DeviceGuard.h", "c10::DeviceGuard",
+                  "0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u",
+                  "c10/core/DeviceGuard.h", "c10::DeviceGuard",
                   "sycl::address_space_cast<sycl::access::address_space::local_space,",
                   "template <bool UseFP64>", "Fitq2ViterbiPassKernel<UseFP64>"):
-        assert token in src, f"missing expected SYCL source token {token!r}"
-    assert "XPUGuard" not in src, "XPUGuard does not exist in PyTorch XPU"
+        assert token in ref_src, f"missing expected SYCL source token {token!r}"
+
+    for kname, (mod, fname, _) in expected_kernels.items():
+        if kname == "fitq2_enc":
+            continue
+        fsrc = (sycl.HERE / fname).read_text(encoding="utf-8")
+        for token in ("fitq2_common_xpu.hpp", "encode_tiles_ldlq", "PYBIND11_MODULE",
+                      "[[sycl::reqd_sub_group_size(32)]]", "c10::DeviceGuard"):
+            assert token in fsrc, f"missing expected token {token!r} in {fname}"
 
 
 def test_xpu_smem_limit_guard_refuses_before_launch(monkeypatch):
@@ -85,10 +105,21 @@ def test_xpu_smem_limit_guard_refuses_before_launch(monkeypatch):
         def contiguous(self):
             return self
 
-    pm = CodeChoice("fq4", effort="keep256", kernel="generic", snapshot="2.0-dev").pm
+    pm_ref = CodeChoice("fq4", effort="keep256", kernel="generic", snapshot="2.0-dev").pm
     with pytest.raises(RuntimeError, match="93248.*65536"):
-        pm._encode(_FakeXpuTensor(), keep=256, info=None)
+        pm_ref._encode(_FakeXpuTensor(), keep=256, info=None)
     assert loaded == [], f"load must not run when SMEM guard refuses; got {loaded}"
+
+    # On 64 KiB SLM, compact fused (<= 48 KiB) skips 93 KB ref spot-checks cleanly.
+    pm_auto = CodeChoice("fq4", effort="keep256", kernel="auto", snapshot="2.0-dev").pm
+    assert pm_auto._spot_check_indices(_FakeXpuTensor(), 0) is None
+
+    # On 32 KiB SLM (< 48 KiB compact fused), kernel='auto' refuses before loading.
+    monkeypatch.setattr(sycl, "max_smem_bytes", lambda dev=None: 32768)
+    pm_low = CodeChoice("fq4", effort="keep256", kernel="auto", snapshot="2.0-dev").pm
+    with pytest.raises(RuntimeError, match="49152.*32768"):
+        pm_low._encode(_FakeXpuTensor(), keep=256, info=None)
+    assert loaded == []
 
 
 def test_xpu_fitq2_dispatch_routing_all_15_codes(monkeypatch):
@@ -96,16 +127,26 @@ def test_xpu_fitq2_dispatch_routing_all_15_codes(monkeypatch):
     calls: list = []
 
     class _FakeXpuExt:
+        def __init__(self, ext_name: str):
+            self.ext_name = ext_name
+
         def encode_tiles(self, x, K, starts, mode_id, V, L, kS_c, f_bits, sc, delta, max_c, centre, unit):
-            calls.append(("encode", x.code_name, mode_id, V))
+            calls.append(("encode", self.ext_name, x.code_name, mode_id, V))
             return (torch.zeros((x.shape[0], x.shape[1]), dtype=torch.int64),
                     torch.zeros((x.shape[0],), dtype=torch.int32))
 
+        def encode_tiles_ldlq(self, x_raw, s_row, K, starts, mode_id, V, L, kS_c, f_bits, sc, delta, max_c,
+                              centre, unit, out_dec, diff_out, acc):
+            calls.append(("ldlq", self.ext_name, x_raw.code_name, mode_id, V))
+            B = x_raw.shape[0] // 16
+            return (torch.zeros((B, 256 // V), dtype=torch.int64),
+                    torch.zeros((B,), dtype=torch.int32))
+
         def decode(self, st, par0, mode_id, V, f_bits, sc, delta):
-            calls.append(("decode", st.code_name, mode_id, V))
+            calls.append(("decode", self.ext_name, st.code_name, mode_id, V))
             return torch.zeros((*st.shape, V), dtype=torch.uint8)
 
-    monkeypatch.setattr(pmvit, "_load_enc", lambda name, dev=None: _FakeXpuExt() if name == "fitq2_enc" else None)
+    monkeypatch.setattr(pmvit, "_load_enc", lambda name, dev=None: _FakeXpuExt(name))
 
     class _FakeXpuTensor:
         is_cuda = False
@@ -118,26 +159,46 @@ def test_xpu_fitq2_dispatch_routing_all_15_codes(monkeypatch):
             self.shape = shape
             self.code_name = code_name
 
+        def dim(self):
+            return len(self.shape)
+
         def float(self):
             return self
 
         def contiguous(self):
             return self
 
+    expected_by_v = {16: "fitq2_v16_fused", 8: "fitq2_v8_fused", 4: "fitq2_v4_fused"}
     for cname in CODES_20:
         cc = CodeChoice(cname, effort="1x", snapshot="2.0-dev", starts=2)
         pm = cc.pm
-        assert pm.pass_kernel(device=torch.device("xpu", 0)) == "fitq2_xpu"
+        assert pm.pass_kernel(device=torch.device("xpu", 0)) == "fitq2_xpu_fused"
+        assert pm._reference().pass_kernel(device=torch.device("xpu", 0)) == "fitq2_xpu_ref"
         nsteps = 256 // cc.V
         x_xpu = _FakeXpuTensor((2, nsteps, cc.V), cname)
         st = pm._encode(x_xpu, keep=None, info=None)
         assert st.shape == (2, nsteps)
-        assert calls[-1] == ("encode", cname, int(pm.fitq2["mode_id"]), cc.V)
+        assert calls[-1] == ("encode", expected_by_v[cc.V], cname, int(pm.fitq2["mode_id"]), cc.V)
+
+        x_raw = _FakeXpuTensor((32, 16), cname)
+        assert pm.ldlq_fused_ok(x_raw) is True
+        assert pm._reference().ldlq_fused_ok(x_raw) is False
+        st_ldlq = pm.encode_ldlq_fused(x_raw, _FakeXpuTensor((32,), cname))
+        assert st_ldlq.shape == (2, nsteps)
+        assert calls[-1] == ("ldlq", expected_by_v[cc.V], cname, int(pm.fitq2["mode_id"]), cc.V)
+
+        st_ref = pm._reference()._encode(x_xpu, keep=None, info=None)
+        assert st_ref.shape == (2, nsteps)
+        assert calls[-1] == ("encode", "fitq2_enc", cname, int(pm.fitq2["mode_id"]), cc.V)
 
         st_xpu = _FakeXpuTensor((2, nsteps), cname)
         qb = pm.qbytes(st_xpu)
         assert qb.shape == (2, nsteps, cc.V)
-        assert calls[-1] == ("decode", cname, int(pm.fitq2["mode_id"]), cc.V)
+        assert calls[-1] == ("decode", "fitq2_enc", cname, int(pm.fitq2["mode_id"]), cc.V)
+
+    # 32 KiB SLM disables ldlq_fused_ok
+    monkeypatch.setattr(sycl, "max_smem_bytes", lambda dev=None: 32768)
+    assert CodeChoice("fq4", effort="1x", snapshot="2.0-dev").pm.ldlq_fused_ok(_FakeXpuTensor((32, 16), "fq4")) is False
 
     pm_cpu = CodeChoice("fq4", effort="fast", snapshot="2.0-dev").pm
     with pytest.raises(RuntimeError, match="CUDA, ROCm, or Apple Silicon MPS"):
@@ -275,3 +336,46 @@ def test_xpu_multi_device_parity():
 def test_xpu_extension_smem_constant():
     ext = sycl.load_sycl("fitq2_enc")
     assert int(ext.smem_bytes()) == pmvit.FITQ2_REF_SMEM_BYTES == 93248
+
+
+@pytest.mark.skipif(not XPU_AVAILABLE, reason="requires the Intel XPU encoder")
+@pytest.mark.parametrize("name", CODES_20)
+def test_xpu_fused_matches_ref_all_15_codes(name):
+    """0-bit exact parity between compact fused SYCL (kernel='auto') and reference SYCL (kernel='generic')."""
+    for starts in (1, 4):
+        pm_fused = CodeChoice(name, effort="1x", kernel="auto", starts=starts, snapshot="2.0").pm
+        pm_ref = CodeChoice(name, effort="1x", kernel="generic", starts=starts, snapshot="2.0").pm
+        nsteps = 256 // pm_fused.V
+        x = torch.randn(4, nsteps, pm_fused.V, generator=torch.Generator().manual_seed(101 + starts)).to("xpu")
+        st_fused = pm_fused.encode(x)
+        st_ref = pm_ref.encode(x)
+        assert torch.equal(st_fused, st_ref), f"{name} (starts={starts}): SYCL fused diverged from fitq2_enc!"
+
+
+@pytest.mark.skipif(not XPU_AVAILABLE, reason="requires the Intel XPU encoder")
+@pytest.mark.parametrize("name", CODES_20)
+def test_xpu_ldlq_fused_matches_ref_all_15_codes(name):
+    """0-bit exact parity of fused row-major 16x16 LDLQ path (including strided slice & deferred_status)."""
+    pm = CodeChoice(name, effort="1x", kernel="auto", starts=2, snapshot="2.0").pm
+    pm_ref = CodeChoice(name, effort="1x", kernel="generic", starts=2, snapshot="2.0").pm
+    nsteps = 256 // pm.V
+    B = 4
+    g = torch.Generator().manual_seed(202)
+    # Strided 16-col slice inside a wider 32-col matrix to exercise non-contiguous row stride
+    W_full = torch.randn(B * 16, 32, generator=g, dtype=torch.float32).to("xpu")
+    X_raw = W_full[:, :16]
+    s_row = (torch.rand(B * 16, generator=g, dtype=torch.float32) * 0.5 + 0.1).to("xpu")
+    assert pm.ldlq_fused_ok(X_raw)
+
+    out_dec = torch.empty_like(X_raw)
+    diff_out = torch.empty_like(X_raw)
+    with pmvit.deferred_status():
+        st_ldlq = pm.encode_ldlq_fused(X_raw, s_row, out_dec=out_dec, diff_out=diff_out)
+
+    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, nsteps, pm.V)
+    st_ref = pm_ref.encode(X_scaled)
+    exp_dec = (pm_ref.decode(st_ref).reshape(B, 16, 16) * s_row.reshape(B, 16, 1)).reshape(B * 16, 16)
+    exp_diff = X_raw - exp_dec
+    assert torch.equal(st_ldlq, st_ref), f"{name}: SYCL encode_ldlq_fused states != fitq2_enc!"
+    assert torch.equal(out_dec, exp_dec), f"{name}: SYCL encode_ldlq_fused out_dec mismatch!"
+    assert torch.equal(diff_out, exp_diff), f"{name}: SYCL encode_ldlq_fused diff_out mismatch!"

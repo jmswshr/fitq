@@ -3,8 +3,8 @@
 """FITQ 2.0 unified tail-biting hash trellis encoder & decoder (group-pruned beam Viterbi).
 
 Covers all FITQ 2.0 codes (V in {4, 8, 16}, f_bits in 0..4, cyclic multi-start starts in {1, 2, 4}):
-  - Compact fused CUDA / ROCm kernels (<= 48 KiB SMEM): ``fitq2_v16_fused``, ``fitq2_v8_fused``, ``fitq2_v4_fused``
-  - Reference CUDA / ROCm encoder/decoder (93,248 B SMEM): ``fitq2_enc`` (``fitq2_viterbi.cu``)
+  - Compact fused CUDA / ROCm / Intel XPU SYCL kernels (<= 48 KiB SMEM/SLM): ``fitq2_v16_fused``, ``fitq2_v8_fused``, ``fitq2_v4_fused``
+  - Reference CUDA / ROCm / Intel XPU SYCL encoder/decoder (93,248 B SMEM/SLM): ``fitq2_enc`` (``fitq2_viterbi.cu`` / ``fitq2_viterbi_xpu.sycl``)
   - Apple Silicon Metal (PyTorch MPS) unified encoder/decoder: ``fitq2_enc`` (``fitq2_viterbi_mps.mm``)
 """
 from __future__ import annotations
@@ -458,7 +458,7 @@ class PMCode:
         return code
 
     def _fitq2_fused_ext(self, K_eff: int, n: int) -> str | None:
-        """Return the compact (<= 48 KiB SMEM) fused CUDA/ROCm extension for this FITQ 2.0 code, or None."""
+        """Return the compact (<= 48 KiB SMEM/SLM) fused CUDA/ROCm/XPU extension for this FITQ 2.0 code, or None."""
         if not self.is_fitq2 or self.fitq2 is None or self.kernel != "auto":
             return None
         if not (1 <= int(K_eff) <= 2048 and 4 <= int(n) <= 64 and (int(n) % 4 == 0)):
@@ -478,7 +478,9 @@ class PMCode:
         if _use_metal_backend(device):
             return "fitq2_metal"
         if _use_sycl_backend(device):
-            return "fitq2_xpu"
+            if self.kernel == "generic" or not (1 <= K <= 2048):
+                return "fitq2_xpu_ref"
+            return "fitq2_xpu_fused"
         if self.kernel == "generic" or not (1 <= K <= 2048):
             return "fitq2_ref"
         return "fitq2_fused"
@@ -493,11 +495,13 @@ class PMCode:
 
     def ldlq_fused_ok(self, X_raw, keep=None) -> bool:
         """True when row-major 16x16 LDLQ fused scale/encode/dequant/diff kernel can run directly on ``X_raw``."""
-        if not (X_raw.is_cuda and X_raw.dtype == torch.float32):
+        is_xpu = bool(getattr(X_raw, "is_xpu", False))
+        if not ((X_raw.is_cuda or is_xpu) and X_raw.dtype == torch.float32):
             return False
         if not self.is_fitq2 or self.fitq2 is None or self.kernel != "auto":
             return False
-        if max_smem_optin(X_raw.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
+        smem_limit = _sycl.max_smem_bytes(X_raw.device) if is_xpu else max_smem_optin(X_raw.device)
+        if smem_limit < FITQ2_FUSED_MAX_SMEM_BYTES:
             return False
         if X_raw.dim() != 2 or X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
             return False
@@ -536,7 +540,7 @@ class PMCode:
             "fitq2_v4_fused" if self.V == 4 else
             ("fitq2_v8_fused" if self.V == 8 else "fitq2_v16_fused")
         )
-        st, status = load(ext_name).encode_tiles_ldlq(
+        st, status = _load_enc(ext_name, X_raw.device).encode_tiles_ldlq(
             X_raw, s_row, int(K), int(self.starts),
             mode_id, int(self.V), int(self.L), int(self.kS_c),
             int(self.f_bits), int(self.sc), int(self.delta), int(f2["max_c"]),
@@ -608,8 +612,10 @@ class PMCode:
         res = cache.get(key)
         if res is not None:
             return res
-        ok = self.kernel_plan() != self._reference().kernel_plan()
+        ok = self.pass_kernel(device=device) != self._reference().pass_kernel(device=device)
         if ok and device.type == "cuda" and max_smem_optin(device) < FITQ2_REF_SMEM_BYTES:
+            ok = False
+        if ok and device.type == "xpu" and _sycl.max_smem_bytes(device) < FITQ2_REF_SMEM_BYTES:
             ok = False
         cache[key] = ok
         return ok
@@ -695,6 +701,7 @@ class PMCode:
                     ref.stats = dict(self.stats)
                     ref._spot_ok_cache = {}
                     ref._fitq2_smem_ok_cache = {}
+                    ref._fitq2_xpu_smem_ok_cache = {}
                     ref._ref = ref
                     self._ref = ref
         return ref
@@ -729,15 +736,23 @@ class PMCode:
                 float(self.unit),
             )
         elif getattr(X, "is_xpu", False):
+            ext_name = self._fitq2_fused_ext(K_eff, n) or "fitq2_enc"
             smem_cache = getattr(self, "_fitq2_xpu_smem_ok_cache", None)
             if smem_cache is None:
                 smem_cache = {}
                 self._fitq2_xpu_smem_ok_cache = smem_cache
-            smem_key = X.device
+            smem_key = (X.device.index, ext_name)
             if not smem_cache.get(smem_key):
-                _check_fitq2_ref_smem(X.device, self.name)
+                if ext_name == "fitq2_enc":
+                    _check_fitq2_ref_smem(X.device, self.name)
+                elif _sycl.max_smem_bytes(X.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
+                    raise RuntimeError(
+                        f"{self.name}: compact fused FITQ 2.0 encoder ({ext_name}) requires up to "
+                        f"{FITQ2_FUSED_MAX_SMEM_BYTES} B workgroup local memory, exceeding device limit "
+                        f"({_sycl.max_smem_bytes(X.device)} B)"
+                    )
                 smem_cache[smem_key] = True
-            st, status = _load_enc("fitq2_enc", X.device).encode_tiles(
+            st, status = _load_enc(ext_name, X.device).encode_tiles(
                 X.float().contiguous(),
                 int(K_eff),
                 int(self.starts),

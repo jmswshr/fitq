@@ -408,7 +408,7 @@ def check_xpu_preflight(
     plan: dict | None = None,
     selected_arch: tuple[int, int] | None = None,
 ) -> dict:
-    """Validate the Intel SYCL toolchain + ``fitq2_enc`` SYCL cache on XPU; return toolchain metadata."""
+    """Validate the Intel SYCL toolchain + FITQ SYCL encoder cache on XPU; return toolchain metadata."""
     from fitq.convert.enc import sycl
 
     icpx = sycl._icpx_path()

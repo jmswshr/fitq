@@ -50,7 +50,7 @@ inline void v16_smem_red_max_u32(uint32_t* p, uint32_t v) { fitq2_smem_red_max_u
 inline void v16_smem_red_or_u32(void* p, uint32_t v) { fitq2_smem_red_or_u32(p, v); }
 inline int v16_hist_shift_512(uint32_t span) { return fitq2_hist_shift_512(span); }
 
-//   step_e = (((...((e0 + e1) + e2) + ...) + e15)) via __fadd_rn
+//   step_e = (((...((e0 + e1) + e2) + ...) + e15)) via IEEE-754 RN addition
 template <bool IS_TERN>
 inline float exact_step_e_v16(uint32_t A, const float (&tab_err)[16][4]) {
     const uint32_t S = IS_TERN ? (A - ((A >> 1) & 0x55555555u)) : A;
@@ -149,6 +149,7 @@ struct alignas(16) FixedV16 {
     int p_cnt[NP];
     uint16_t p_pref[NP + 2];
     int bkt_off[34];         // TERN: 32-bucket counting sort offsets (q_pre >> 3)
+    int sg_bcast[16];
 };
 
 template <int KM, bool IS_TERN, int NT = 256>
@@ -1051,9 +1052,7 @@ struct V16Engine {
 
           #pragma unroll 1
           while (true) {
-              int task = 0;
-              if (v16_elect_one()) task = v16_smem_atomic_add_s32(&F->next, 1);
-              task = shfl_sync(V16_FULL, task, 0);
+              const int task = fitq2_sg_atomic_add_s32(sg(), &F->next, 1, F->sg_bcast);
               if (task >= n_tasks) break;
 
               const int w_loc = task >> SPLIT_SHIFT;
@@ -1294,9 +1293,7 @@ struct V16Engine {
       auto emit_cond = [&](bool take, uint2 cl) __attribute__((always_inline)) {
           const unsigned bm = ballot_sync(V16_FULL, take);
           if (bm) {
-              int base = 0;
-              if (v16_elect_one()) base = v16_smem_atomic_add_s32(&F->ecur, fitq2_popc(bm));
-              base = shfl_sync(V16_FULL, base, 0);
+              const int base = fitq2_sg_atomic_add_s32(sg(), &F->ecur, fitq2_popc(bm), F->sg_bcast);
               if (take) {
                   const int pos = base + fitq2_popc(bm & lt);
                   if (pos < MAX_CAND) tmp[pos] = cl;
@@ -1565,9 +1562,7 @@ struct V16Engine {
           const unsigned bm1 = TWO_PER_THR ? ballot_sync(V16_FULL, emit1) : 0u;
           const int tot_w = fitq2_popc(bm0) + fitq2_popc(bm1);
           if (tot_w) {
-              int base = 0;
-              if (v16_elect_one()) base = v16_smem_atomic_add_s32(&F->cnt, tot_w);
-              base = shfl_sync(V16_FULL, base, 0);
+              const int base = fitq2_sg_atomic_add_s32(sg(), &F->cnt, tot_w, F->sg_bcast);
               if (emit0) {
                   const int out_i = base + fitq2_popc(bm0 & lt);
                   if (out_i < BUF_UNIQ) {
@@ -1724,9 +1719,7 @@ struct V16Engine {
                   }
                   const unsigned bm = ballot_sync(V16_FULL, emit);
                   if (bm) {
-                      int base = 0;
-                      if (v16_elect_one()) base = v16_smem_atomic_add_s32(&F->cnt, fitq2_popc(bm));
-                      base = shfl_sync(V16_FULL, base, 0);
+                      const int base = fitq2_sg_atomic_add_s32(sg(), &F->cnt, fitq2_popc(bm), F->sg_bcast);
                       if (emit) {
                           const int out_i = base + fitq2_popc(bm & lt);
                           if (out_i < BUF_UNIQ) {
@@ -2065,9 +2058,7 @@ struct V16Engine {
               }
               const unsigned bb = ballot_sync(V16_FULL, sel);
               if (bb) {
-                  int bw = 0;
-                  if (v16_elect_one()) bw = v16_smem_atomic_add_s32(&F->ecur, fitq2_popc(bb));
-                  bw = shfl_sync(V16_FULL, bw, 0);
+                  const int bw = fitq2_sg_atomic_add_s32(sg(), &F->ecur, fitq2_popc(bb), F->sg_bcast);
                   if (sel) {
                       const int k = bw + fitq2_popc(bb & lt);
                       if (k < K) {

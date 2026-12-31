@@ -137,6 +137,7 @@ struct alignas(16) FixedV8 {
     uint32_t o_state, anc_min, anc_max, umin, umax, umax_sel;
     int p_cnt[16];
     uint16_t p_pref[18];
+    int sg_bcast[16];
 };
 
 template <int MODE, int KSC, int KM, int NT>
@@ -245,7 +246,7 @@ static_assert(LayV8<MODE_Q2, 12, 1024, 256>::total <= 24576, "fq1p5 KM=1024 NT=2
 static_assert(LayV8<MODE_Q2, 12, 1024, 512>::total <= 24576, "fq1p5 KM=1024 NT=512 must fit 2 CTAs/SM");
 
 // ============================================================================
-// Sound per-T 8-lane DP4A slack (computed by 1 warp, zero extra __syncthreads)
+// Sound per-T 8-lane DP4A slack (computed by 1 subgroup, zero extra barriers)
 
 template <bool UseFP64>
 struct V8Engine {
@@ -639,7 +640,7 @@ struct V8Engine {
       }
   }
 
-  // 4-warp tree conv32: ONLY 2 internal __syncthreads + volatile vcbuf (0 compiler hoisting!).
+  // 4-subgroup tree conv32: ONLY 2 internal group_barrier + volatile vcbuf (0 compiler hoisting!).
   template <int MODE>
   inline void v8_tree_conv32_4w(
       FixedV8<MODE>* const F, const int*  pred_H, float*  cbuf,
@@ -1305,7 +1306,7 @@ struct V8Engine {
   }
 
   // ============================================================================
-  // Exact FP32 8-lane flush (bit-identical left-to-right __fadd_rn)
+  // Exact FP32 8-lane flush (bit-identical left-to-right IEEE-754 RN addition)
   // ============================================================================
 
   template <int MODE, int KSC, int KM, int NT>
@@ -1588,9 +1589,7 @@ struct V8Engine {
 
       #pragma unroll 1
       while (true) {
-          int task = 0;
-          if (v8_elect_one()) task = v8_smem_atomic_add_s32(&F->next, 1);
-          task = shfl_sync(V8_FULL, task, 0);
+          const int task = fitq2_sg_atomic_add_s32(sg(), &F->next, 1, F->sg_bcast);
           if (task >= n_tasks) break;
 
           int w_loc, part_id, n_parts;
@@ -1938,9 +1937,7 @@ struct V8Engine {
               const bool occ = (gv != 0xFFFFFFFFu);
               const unsigned bb = ballot_sync(V8_FULL, occ);
               if (bb) {
-                  int base = 0;
-                  if (v8_elect_one()) base = v8_smem_atomic_add_s32(&F->cnt, fitq2_popc(bb));
-                  base = shfl_sync(V8_FULL, base, 0);
+                  const int base = fitq2_sg_atomic_add_s32(sg(), &F->cnt, fitq2_popc(bb), F->sg_bcast);
                   if (occ) {
                       const int out_i = base + fitq2_popc(bb & lt);
                       const uint32_t uc = ht_uc[s];
@@ -2088,9 +2085,7 @@ struct V8Engine {
           const int my_em = fitq2_popc(emask);
           const int w_tot = reduce_add_sync(V8_FULL, my_em);
           if (w_tot > 0) {
-              int base = 0;
-              if (v8_elect_one()) base = v8_smem_atomic_add_s32(&F->cnt, w_tot);
-              base = shfl_sync(V8_FULL, base, 0);
+              const int base = fitq2_sg_atomic_add_s32(sg(), &F->cnt, w_tot, F->sg_bcast);
               int pfx = my_em;
               #pragma unroll
               for (int off = 1; off < 32; off <<= 1) {
@@ -2776,9 +2771,7 @@ struct V8Engine {
               }
               const unsigned bb = ballot_sync(V8_FULL, sel);
               if (bb) {
-                  int bw = 0;
-                  if (v8_elect_one()) bw = v8_smem_atomic_add_s32(&F->ecur, fitq2_popc(bb));
-                  bw = shfl_sync(V8_FULL, bw, 0);
+                  const int bw = fitq2_sg_atomic_add_s32(sg(), &F->ecur, fitq2_popc(bb), F->sg_bcast);
                   if (sel) {
                       const int k = bw + fitq2_popc(bb & lt);
                       if (k < K) {

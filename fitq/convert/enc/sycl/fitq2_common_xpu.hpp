@@ -273,6 +273,20 @@ inline int fitq2_smem_atomic_add_s32(int* p, int v) {
     return slm_atomic(p).fetch_add(v);
 }
 
+// Sub-group-uniform SLM atomic-add + broadcast via a per-sub-group SLM slot.
+// Avoids an Intel IGC (icpx 2026.1) miscompilation where
+//   int b = 0; if (lane == 0) b = slm_atomic(p).fetch_add(n); b = select_from_group(sg, b, 0);
+// drops lane 0's return value (broadcasting 0) when lane 0 does not directly consume b.
+inline int fitq2_sg_atomic_add_s32(sycl::sub_group sg, int* counter, int delta, int* sg_bcast) {
+    int* const slot = sg_bcast + static_cast<uint32_t>(sg.get_group_linear_id());
+    if (sg.get_local_linear_id() == 0u) {
+        const int prev = fitq2_smem_atomic_add_s32(counter, delta);
+        slm_atomic(slot).store(prev);
+    }
+    sycl::group_barrier(sg);
+    return slm_atomic(slot).load();
+}
+
 inline uint32_t fitq2_smem_atomic_add_u32(uint32_t* p, uint32_t v) {
     return slm_atomic(p).fetch_add(v);
 }
