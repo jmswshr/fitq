@@ -56,14 +56,15 @@ def _detect_unified_memory(dev=None, *, unified_override: bool | None = None) ->
         return bool(unified_override)
     try:
         import torch
+        from fitq.convert.runtime import accel
         from fitq.convert.runtime.compat import is_unified_memory_device
 
         if dev is None:
-            if not torch.cuda.is_available():
+            if not accel.is_gpu_available():
                 return False
             return bool(is_unified_memory_device(0))
         d = torch.device(dev)
-        if d.type != "cuda" or not torch.cuda.is_available():
+        if not accel.is_gpu_device(d) or not accel.is_gpu_available():
             return False
         return bool(is_unified_memory_device(d))
     except Exception:

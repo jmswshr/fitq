@@ -16,6 +16,7 @@ import threading
 from typing import Any
 
 import torch
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 import torch.nn as nn
 import torch.nn.functional as F
@@ -77,7 +78,7 @@ class FamilyAdapter(ABC):
         self.cfg, self.model_type, self.tc = self._load_config()
         self._validate_code_path()
         self.M = self._import_transformers_module()
-        if str(self.dev).startswith("cuda"):
+        if accel.is_gpu_device(self.dev):
             from fitq.convert.runtime.gdn_fast import install_fast_gdn
 
             install_fast_gdn(self.M)
@@ -307,11 +308,11 @@ class FamilyAdapter(ABC):
         if override is not None:
             return int(override)
         d = torch.device(self.dev)
-        if d.type != "cuda" or not torch.cuda.is_available():
+        if not accel.is_gpu_device(d) or not accel.is_gpu_available():
             return None
         try:
             free_b, _ = _cap_mem_get_info(d)
-            cached = max(0, int(torch.cuda.memory_reserved(d)) - int(torch.cuda.memory_allocated(d)))
+            cached = max(0, int(accel.memory_reserved(d)) - int(accel.memory_allocated(d)))
             return int(free_b) + cached
         except Exception:
             return None
@@ -405,8 +406,8 @@ class FamilyAdapter(ABC):
                 from fitq.convert.enc.pmvit import clear_workspaces
                 clear_workspaces()
                 gc.collect()
-                if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                if accel.is_gpu_device(self.dev) and accel.is_gpu_available():
+                    accel.empty_cache(self.dev)
                 rechecked = self._free_vram_bytes()
                 if rechecked is not None:
                     avail_vram = rechecked
@@ -477,8 +478,8 @@ class FamilyAdapter(ABC):
             from fitq.convert.enc.pmvit import clear_workspaces
             clear_workspaces()
             gc.collect()
-            if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if accel.is_gpu_device(self.dev) and accel.is_gpu_available():
+                accel.empty_cache(self.dev)
             rechecked = self._free_vram_bytes()
             if rechecked is not None:
                 avail_vram = rechecked
@@ -508,8 +509,8 @@ class FamilyAdapter(ABC):
         set_module_tensor(ex, "gate_up_proj", gu_cpu)
         set_module_tensor(ex, "down_proj", dn_cpu)
         self._mark_offloaded_experts(ex, int(chunk_size))
-        if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if accel.is_gpu_device(self.dev) and accel.is_gpu_available():
+            accel.empty_cache(self.dev)
         log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, file=sys.stderr, flush=True))
         loc = where or f"layer {l}"
         log_fn(

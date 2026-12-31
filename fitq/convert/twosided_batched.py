@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import os
 import threading
+from typing import Any
 
 import torch
 
+from fitq.convert.runtime import accel
 _ENABLE_TRI_FINISH_BATCHED = True
 
 
@@ -58,7 +60,7 @@ def can_batch_twosided_jobs(jobs) -> bool:
 
     j0 = jobs[0]
     if not (
-        j0.W.is_cuda
+        accel.is_gpu_tensor(j0.W)
         and j0.ng == 1
         and j0.d == 16
         and j0.tr == 16
@@ -182,7 +184,7 @@ def _feedback_wave_col(gm_col: torch.Tensor, rows: int, lo: int, hi: int, tr: in
 
 def _can_pingpong_twosided(B: int, R: int, C: int, m: int, n: int, dev: torch.device, *, in_pipelined: bool) -> bool:
     """True when a two-sided batched lockstep group can split into 2 concurrent ping-pong streams."""
-    if in_pipelined or dev.type != "cuda" or B < 16:
+    if in_pipelined or not accel.is_gpu_device(dev) or B < 16:
         return False
     if os.environ.get("FITQ_PINGPONG_OVERLAP", "1").strip().lower() in ("0", "off", "false"):
         return False
@@ -191,7 +193,7 @@ def _can_pingpong_twosided(B: int, R: int, C: int, m: int, n: int, dev: torch.de
 
     if not multistream_pack_enabled():
         return False
-    n_sm = max(1, int(torch.cuda.get_device_properties(dev).multi_processor_count))
+    n_sm = accel.sm_count(dev)
     half = B // 2
     if half * min(R, C) < 4 * n_sm:
         return False
@@ -449,14 +451,14 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
     q0 = j0.q
 
     # Dual-stream ping-pong overlap (packing || rounding) on large same-code two-sided batches.
-    ts_ext = _cuda_twosided_ops(dev) if (not use_blk and dev.type == "cuda" and R <= 65535 and C <= 65535) else None
+    ts_ext = _cuda_twosided_ops(dev) if (not use_blk and accel.is_gpu_device(dev) and R <= 65535 and C <= 65535) else None
     if ts_ext is not None and _can_pingpong_twosided(B, R, C, m, n, dev, in_pipelined=in_pipelined):
         half = B // 2
         if jobs[0].q is not jobs[half].q:
             from fitq.convert.pipe_accel import _ensure_cuda_linalg_initialized, get_by_code_streams
 
             _ensure_cuda_linalg_initialized(dev)
-            main = torch.cuda.current_stream(dev)
+            main = accel.current_stream(dev)
             streams = get_by_code_streams(dev, 2)
             for st in streams:
                 st.wait_stream(main)
@@ -465,14 +467,14 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
                 for j in j_grp:
                     for attr in ("W", "Uobinv_T", "Uibinv_rev", "Ui3_rev", "UoA_all_rev", "_Uo_raw"):
                         t = getattr(j, attr, None)
-                        if isinstance(t, torch.Tensor) and t.is_cuda:
+                        if isinstance(t, torch.Tensor) and accel.is_gpu_tensor(t):
                             t.record_stream(st)
             errs: list[BaseException] = []
             lock = threading.Lock()
 
-            def _run_half(j_grp, st: torch.cuda.Stream) -> None:
+            def _run_half(j_grp, st: Any) -> None:
                 try:
-                    with torch.cuda.device(dev), torch.cuda.stream(st):
+                    with accel.device_ctx(dev), accel.stream(st):
                         run_batched_lockstep(j_grp, tr, in_pipelined=True)
                 except BaseException as exc:
                     with lock:
@@ -490,7 +492,7 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
                 raise errs[0]
             for j in jobs:
                 for t in (j.Q, j.states, j.state.get("s"), j.state.get("_floored_nz")):
-                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                    if isinstance(t, torch.Tensor) and accel.is_gpu_tensor(t):
                         t.record_stream(main)
             return
 

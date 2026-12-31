@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 
 import torch
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.convert.runtime import prof
@@ -219,12 +220,12 @@ _LARGE_DENSE_DIM = 12288
 
 
 def _dense_vram_budget_bytes(dev) -> int | None:
-    """VRAM budget for batching independent dense linears in ``round_dense`` (None on non-CUDA)."""
+    """VRAM budget for batching independent dense linears in ``round_dense`` (None on non-GPU)."""
     dev_obj = torch.device(dev)
-    if dev_obj.type != "cuda":
+    if not accel.is_gpu_device(dev_obj):
         return None
     free_b, _ = _cap_mem_get_info(dev_obj)
-    cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    cached_free = max(0, int(accel.memory_reserved(dev_obj)) - int(accel.memory_allocated(dev_obj)))
     return int(0.40 * (int(free_b) + cached_free))
 
 
@@ -462,7 +463,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     n_rounded = 0
     n_twosided = 0
     t_round_tot = 0.0
-    is_cuda = torch.device(dev).type == "cuda"
+    is_cuda = accel.is_gpu_device(dev)
 
     for batch in batches:
         items: list[Item] = []
@@ -613,7 +614,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
         hq_cache.clear()
         if slim_vram:
             h_gpu.clear()
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
         prof.stop(_ps)
 
         t0 = time.time()
@@ -833,7 +834,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                 it_ref.H = None
         del items, res, meta_b, hoq_b, h_gpu
         if slim_vram:
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
 
     log(f"  {pfx}: {n_rounded} linears rounded ({n_twosided} two-sided) {t_round_tot:.1f}s")
     records, stats = [], {}
@@ -1085,7 +1086,7 @@ def expert_out_blocks(hx: dict, es: list[int], p: str, D: int, device=None) -> t
 
 def _cuda_avail_vram_bytes(dev_obj: torch.device) -> int:
     free_b = int(_cap_mem_get_info(dev_obj)[0])
-    cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    cached_free = max(0, int(accel.memory_reserved(dev_obj)) - int(accel.memory_allocated(dev_obj)))
     return free_b + cached_free
 
 
@@ -1109,7 +1110,7 @@ def _max_onesided_expert_batch(I: int, D: int, dev) -> int:
     from fitq.convert.expert_batch import env_max_expert_batch, is_unified_cuda
     true_per_exp_b = (14 * I * D + 4 * D * D + 4 * I * I) * 4
     dev_obj = torch.device(dev)
-    vram_budget = int(0.45 * _unified_safe_vram_bytes(dev_obj)) if dev_obj.type == "cuda" else int(1.5 * (1 << 30))
+    vram_budget = int(0.45 * _unified_safe_vram_bytes(dev_obj)) if accel.is_gpu_device(dev_obj) else int(1.5 * (1 << 30))
     cap = env_max_expert_batch() or (24 if is_unified_cuda(dev_obj) else 256)
     return max(1, min(cap, vram_budget // max(1, true_per_exp_b)))
 
@@ -1121,7 +1122,7 @@ def _max_twosided_expert_batch(I: int, D: int, dev, min_chunk: int) -> int:
     from fitq.convert.expert_batch import env_max_expert_batch, is_unified_cuda
     per_exp_b = (24 * I * D + 6 * D * D + 6 * I * I + (2 * I + D) * BLK * 4) * 4
     dev_obj = torch.device(dev)
-    vram_budget = int(0.35 * _unified_safe_vram_bytes(dev_obj)) if dev_obj.type == "cuda" else int(1.0 * (1 << 30))
+    vram_budget = int(0.35 * _unified_safe_vram_bytes(dev_obj)) if accel.is_gpu_device(dev_obj) else int(1.0 * (1 << 30))
     cap = env_max_expert_batch() or (24 if is_unified_cuda(dev_obj) else 64)
     return max(min(int(min_chunk), cap), min(cap, vram_budget // max(1, per_exp_b)))
 
@@ -1134,7 +1135,7 @@ def _max_shared_down_expert_batch(I: int, D: int, dev) -> int:
     per_exp_b = D * D * 8 + (8 * I * D + 3 * I * I) * 4
     peak_chol_b = 3 * D * D * 8
     dev_obj = torch.device(dev)
-    raw = int(0.45 * _unified_safe_vram_bytes(dev_obj)) if dev_obj.type == "cuda" else int(1.0 * (1 << 30))
+    raw = int(0.45 * _unified_safe_vram_bytes(dev_obj)) if accel.is_gpu_device(dev_obj) else int(1.0 * (1 << 30))
     vram_budget = max(0, raw - peak_chol_b)
     cap = env_max_expert_batch() or (24 if is_unified_cuda(dev_obj) else 128)
     return max(1, min(cap, vram_budget // max(1, per_exp_b)))
@@ -1567,7 +1568,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     _claimed_done: set[int] = set()
     _can_super_tap = bool(
         prior_etap is None
-        and torch.device(dev).type == "cuda"
+        and accel.is_gpu_device(dev)
         and len(tap_plans) > 1
     )
     can_yield = bool(should_yield is not None and chunks is not None and not getattr(chunks, "lead", True))
@@ -1738,8 +1739,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 # runs rarely in a long layer: collect once per tap group (frees unreachable objects only)
                 gc.collect()
             expert_fired.keep(ctx.work, dead_neurons.label(l, kp), ex, tap_ids, fired_st)
-            if _MEM_LOG and torch.cuda.is_available():
-                log(f"  mem tap {c0:04d}: allocated {torch.cuda.memory_allocated(dev) / 2 ** 30:.2f} GiB")
+            if _MEM_LOG and accel.is_gpu_available():
+                log(f"  mem tap {c0:04d}: allocated {accel.memory_allocated(dev) / 2 ** 30:.2f} GiB")
             if cached_hall is None:
                 cached_hall = eres["Hall"]
                 if hall_path is not None and prior_etap is None:
@@ -1909,7 +1910,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 from fitq.convert.expert_batch import is_unified_cuda
                 from fitq.convert.pipe_accel import multistream_pack_enabled
                 n_batch_e = sum(len(pos_sub) for pos_sub, _, _ in sub_entries)
-                avail_vram_b = _unified_safe_vram_bytes(torch.device(dev)) if torch.device(dev).type == "cuda" else 0
+                avail_vram_b = _unified_safe_vram_bytes(torch.device(dev)) if accel.is_gpu_device(dev) else 0
                 est_both_b = n_batch_e * ((2 * I * D * 8 + D * D * 4) + (D * I * 8 + D * D * 8 + I * I * 6)) + (512 << 20)
                 overlap_shared_down = bool(
                     ROUND_KINDS_TOGETHER
@@ -1917,7 +1918,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     and not slim_shared_down
                     and not is_unified_cuda(torch.device(dev))
                     and multistream_pack_enabled()
-                    and torch.device(dev).type == "cuda"
+                    and accel.is_gpu_device(dev)
                     and avail_vram_b >= (6 << 30)
                     and est_both_b <= int(0.45 * avail_vram_b)
                 )
@@ -1975,8 +1976,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                             post_sub(*k, res, pos_sub, got_sub)
                         del prepped, res, its
                         k = it = merged_aux = None   # as above: nothing of this kind's batch outlives it
-                        if is_unified_cuda(torch.device(dev)) and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                        if is_unified_cuda(torch.device(dev)) and accel.is_gpu_available():
+                            accel.empty_cache(dev)
                 prof.stop(_pc)
                 if yielded_mid_group:
                     break

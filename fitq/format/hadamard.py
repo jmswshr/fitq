@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import torch
 
+from fitq.convert.runtime import accel
+
 _HCACHE: dict = {}
 
 
@@ -316,7 +318,7 @@ class RHT:
         """U x along the last dim."""
         if self.b == 1:
             return x
-        if x.is_cuda and 2 <= self.b <= 4096:
+        if accel.is_gpu_tensor(x) and 2 <= self.b <= 4096:
             import torch
             if x.dtype == torch.float64:
                 fn = _cuda_fwht_fp64(x.device)
@@ -330,7 +332,7 @@ class RHT:
         """U^T y along the last dim."""
         if self.b == 1:
             return y
-        if y.is_cuda and 2 <= self.b <= 4096:
+        if accel.is_gpu_tensor(y) and 2 <= self.b <= 4096:
             import torch
             if y.dtype == torch.float64:
                 fn = _cuda_fwht_fp64(y.device)
@@ -411,7 +413,7 @@ def fwht_fp64_batched(x: torch.Tensor, signs: torch.Tensor, block: int, is_inv: 
         return x.to(dtype=torch.float64)
     x64 = x.to(dtype=torch.float64).contiguous()
     s64 = signs.to(device=x64.device, dtype=torch.float64).contiguous()
-    if x64.is_cuda and 2 <= block <= 4096:
+    if accel.is_gpu_tensor(x64) and 2 <= block <= 4096:
         fn = _cuda_fwht_fp64(x64.device)
         if fn is not None:
             return fn(x64, s64, int(block), bool(is_inv))
@@ -446,7 +448,7 @@ def unrotate_weight(Wr: torch.Tensor, U: RHT, V: RHT) -> torch.Tensor:
 def rotate_hessian(H: torch.Tensor, U: RHT) -> torch.Tensor:
     """U H U^T."""
     n = int(H.shape[0])
-    if H.is_cuda and n >= 8192:
+    if accel.is_gpu_tensor(H) and n >= 8192:
         import torch
         step = 2048
         out_dev = H.device

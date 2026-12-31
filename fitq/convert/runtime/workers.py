@@ -13,6 +13,7 @@ from enum import Enum
 from pathlib import Path
 
 import torch
+from fitq.convert.runtime import accel
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -309,10 +310,8 @@ def gpu_pcie_root_group(dev: int = 0) -> str:
         return _PCIE_ROOT_CACHE
     root = ""
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            p = torch.cuda.get_device_properties(int(dev))
+        if accel.is_gpu_available():
+            p = accel.get_device_properties(int(dev))
             dom = int(getattr(p, "pci_domain_id", 0))
             bus = int(getattr(p, "pci_bus_id", -1))
             slot = int(getattr(p, "pci_device_id", -1))

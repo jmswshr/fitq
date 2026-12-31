@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
+from fitq.convert.runtime import accel
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -153,7 +154,7 @@ SUM_MODES = ("ieee", "bf16", "split")
 
 
 def _tc_ok(*ts: torch.Tensor) -> bool:
-    return all(t.is_cuda for t in ts)
+    return all(accel.is_gpu_tensor(t) for t in ts)
 
 
 def _hilo(X: torch.Tensor, sums: str):
@@ -214,7 +215,7 @@ EXPERT_MODES = ("off", "loop", "grouped_seq")
 
 def _gmm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """Rows of a sorted by group times b[g] ([G, K, N]) -> [rows, N] via ``F.grouped_mm`` on CUDA BF16."""
-    if (a.is_cuda and not getattr(torch.version, "hip", None)
+    if (a.device.type == "cuda" and not getattr(torch.version, "hip", None)
             and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
             and hasattr(F, "grouped_mm") and a.shape[0] > 0
             and a.shape[-1] % 8 == 0 and b.shape[-1] % 8 == 0):
@@ -796,8 +797,8 @@ def _run_rows(items, fwd, done, threads: int, guard, back=None) -> None:
             break
     else:
         return
-    cdev = torch.cuda.current_device() if torch.cuda.is_initialized() else None
-    bind = (lambda: torch.cuda.set_device(cdev)) if cdev is not None else (lambda: None)
+    cdev = accel.current_device() if accel.is_initialized() else None
+    bind = (lambda: accel.set_device(cdev)) if cdev is not None else (lambda: None)
     nf = max(1, threads - 1) if back is not None else threads
     fx = ThreadPoolExecutor(nf, thread_name_prefix="hout-fwd", initializer=bind)
     bx = ThreadPoolExecutor(1, thread_name_prefix="hout-bwd", initializer=bind) if back is not None else None
@@ -844,7 +845,7 @@ def _run_rows(items, fwd, done, threads: int, guard, back=None) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 def _device_name(dev) -> str:
     d = torch.device(dev)
-    return torch.cuda.get_device_name(d) if d.type == "cuda" else d.type
+    return accel.get_device_name(d) if accel.is_gpu_device(d) else d.type
 
 
 def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None,
@@ -1195,7 +1196,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     def free(*, force_gc: bool = False):
         d = torch.device(dev)
         eff_force = bool(force_gc or SEG > 1)
-        if not eff_force and d.type == "cuda" and torch.cuda.is_available():
+        if not eff_force and accel.is_gpu_device(d) and accel.is_gpu_available():
             from fitq.convert.runner import free_vram_bytes
             if free_vram_bytes(d) >= (12 << 30):
                 return

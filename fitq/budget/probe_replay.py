@@ -6,6 +6,7 @@
 def prepare_group(routed, output, incoming, *, available=None):
     import torch
     from fitq.convert.hout import _OffloadedGroupedExpertsFn
+    from fitq.convert.runtime import accel
     from fitq.convert.runtime.compat import mem_get_info
 
     node = routed.grad_fn
@@ -13,7 +14,7 @@ def prepare_group(routed, output, incoming, *, available=None):
             or not node.seq or len(incoming) < 2):
         return 1
     if available is None:
-        if not routed.is_cuda:
+        if not accel.is_gpu_tensor(routed):
             return 1
         available, _ = mem_get_info(routed.device)
     x, indices, weights, _, _ = node.saved_tensors

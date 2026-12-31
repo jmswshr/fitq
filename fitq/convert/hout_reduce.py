@@ -55,6 +55,7 @@ from fitq.convert.runtime.subprocess_orch import (
     atomic_hash_torch_save,
     compute_row_ranges,
     gpu_env,
+    hide_gpus_env,
     spawn_stage,
     terminate_procs,
 )
@@ -1407,7 +1408,7 @@ def run_shared_reduce_orchestrator(
     if keep_work and "--keep-work" not in reduce_argv:
         reduce_argv.append("--keep-work")
 
-    reducer_env = {**(extra_env or {}), "CUDA_VISIBLE_DEVICES": ""}
+    reducer_env = {**(extra_env or {}), **hide_gpus_env()}
     worker_procs: list[tuple[str, Any]] = []
     reducer_proc = None
     _shm_cm = shm_signal_guard((stage_dir,) if is_shm_stage else ())

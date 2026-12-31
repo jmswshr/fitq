@@ -30,6 +30,7 @@ import statistics
 from typing import Any
 
 import torch
+from fitq.convert.runtime import accel
 import torch.nn as nn
 
 from fitq.budget.fisher_math import FisherSensitivityError
@@ -196,11 +197,11 @@ def _resolve_carry_ram_budget_bytes(
         except ValueError:
             pass
     is_uni = unified_override
-    if is_uni is None and torch.cuda.is_available():
+    if is_uni is None and accel.is_gpu_available():
         try:
             from fitq.convert.runtime.compat import is_unified_memory_device
 
-            is_uni = bool(is_unified_memory_device(torch.device("cuda", torch.cuda.current_device())))
+            is_uni = bool(is_unified_memory_device(torch.device(accel.gpu_device_type(), accel.current_device())))
         except Exception:
             is_uni = False
     if is_uni and raw == "auto":

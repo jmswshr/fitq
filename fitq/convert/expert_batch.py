@@ -12,6 +12,7 @@ import os
 from typing import Sequence
 
 import torch
+from fitq.convert.runtime import accel
 
 from fitq.format.hadamard import RHT, fwht_fp64_batched, hadamard_matrix, rotate_hessian, rotate_weight
 
@@ -32,7 +33,7 @@ class SharedHoutPrep:
             ho_dev.dim() == 2
             and ho_dev.shape[0] == ho_dev.shape[1]
             and ho_dev.shape[0] > 0
-            and ho_dev.is_cuda
+            and accel.is_gpu_tensor(ho_dev)
         )
 
     def prepare_batch(self, vs: Sequence[RHT]) -> list[torch.Tensor]:
@@ -229,7 +230,7 @@ def batch_expert_post_metrics(
     if B == 0:
         return []
     dev = Ws[0].device
-    if not Ws[0].is_cuda:
+    if not accel.is_gpu_tensor(Ws[0]):
         from fitq.convert.rounding import proxy_errors
         out = []
         for W, Q, H, R in zip(Ws, Qs, Hs, Rs):
@@ -331,7 +332,7 @@ def batch_refit_twosided_scales(
     it0 = items[0]
     q0 = it0.q
     if not (
-        it0.W.is_cuda
+        accel.is_gpu_tensor(it0.W)
         and isinstance(q0, _TileTrellisQuantizer)
         and getattr(q0, "fp32_scales", False)
         and getattr(q0, "srow_refit", False)
@@ -535,8 +536,8 @@ def env_max_expert_batch() -> int | None:
 
 
 def is_unified_cuda(dev_obj: torch.device) -> bool:
-    """True when ``dev_obj`` is a unified-memory CUDA device (e.g. GB10 / Grace-Blackwell)."""
-    if dev_obj.type != "cuda":
+    """True when ``dev_obj`` is a unified-memory GPU device (e.g. GB10 / Grace-Blackwell, integrated XPU)."""
+    if not accel.is_gpu_device(dev_obj):
         return False
     try:
         from fitq.convert.runtime.compat import is_unified_memory_device

@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.runner import available_host_ram_bytes
 
 _DTYPE_BYTES: dict[str, int] = {
@@ -94,14 +95,14 @@ def _raw_dict_nbytes(raw: dict | None) -> int:
 
 def _try_pin_raw(raw: dict, *, dev_index: int | None, pin_cap_bytes: int) -> dict:
     """Best-effort pin of non-mmap CPU tensors for faster H2D DMA; falls back cleanly on any failure."""
-    if pin_cap_bytes <= 0 or not torch.cuda.is_available():
+    if pin_cap_bytes <= 0 or not accel.is_gpu_available():
         return raw
     nb = _raw_dict_nbytes(raw)
     if nb <= 0 or nb > pin_cap_bytes:
         return raw
     try:
         if dev_index is not None:
-            torch.cuda.set_device(dev_index)
+            accel.set_device(dev_index)
         pinned: dict = {}
         for k, v in raw.items():
             if (isinstance(v, torch.Tensor) and v.device.type == "cpu"
@@ -150,7 +151,7 @@ class BoundedLayerPrefetcher:
         want = _env_enabled("FITQ_LAYER_PREFETCH", True) if enabled is None else bool(enabled)
         self.enabled = bool(can_read and want)
         self._dev = torch.device(dev) if dev is not None else None
-        self._dev_is_cuda = bool(self._dev is not None and self._dev.type == "cuda" and torch.cuda.is_available())
+        self._dev_is_cuda = bool(self._dev is not None and accel.is_gpu_device(self._dev) and accel.is_gpu_available())
         self._dev_index = self._dev.index if (self._dev_is_cuda and self._dev is not None) else None
         # Skip pin_memory when expert mmap is active so file-backed tensors are never duplicated
         self._pin_memory = bool(pin_memory and self._dev_is_cuda and getattr(arch, "expert_source", "copy") != "mmap")

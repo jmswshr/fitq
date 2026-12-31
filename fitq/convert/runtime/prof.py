@@ -14,14 +14,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from fitq.convert.runtime import accel
+
 ON = os.environ.get("FITQ_CONV_PROF", "") not in ("", "0")
 _T: dict = {}
 
 
 def _sync():
-    import torch
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        torch.cuda.synchronize()
+    if accel.is_gpu_available() and accel.is_initialized():
+        accel.synchronize()
 
 
 @contextmanager

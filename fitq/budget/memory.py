@@ -725,8 +725,10 @@ def estimate_hout_segment(
         return 1
     free_vram = free_vram_bytes_override
     if free_vram is None:
-        want_cuda = bool(gpus) or str(stage_device).startswith("cuda") or str(stage_device) == "auto"
-        if want_cuda:
+        from fitq.convert.runtime import accel
+
+        want_gpu = bool(gpus) or accel.is_gpu_device(stage_device) or str(stage_device) == "auto"
+        if want_gpu:
             if query_gpus_fn is None:
                 from fitq.convert.runtime.subprocess_orch import query_nvidia_smi_gpus as query_gpus_fn
             smi = query_gpus_fn()

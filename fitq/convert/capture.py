@@ -23,6 +23,7 @@ from typing import Iterable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from fitq.convert.runtime import accel
 
 
 from fitq.convert.expert_fired import FiredAccum
@@ -1240,9 +1241,9 @@ class ExpertTap:
         self._gu_chunk = max(1, E)
         from fitq.convert.expert_tap_fast import BufferedGramAccum, can_batch_down_input
 
-        self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
-        self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
-        self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
+        self._can_batch_dn = bool(accel.is_gpu_device(dev) and can_batch_down_input(ex))
+        self._r_buf = BufferedGramAccum(E, D) if (accel.is_gpu_device(dev) and E > 0 and D >= 512) else None
+        self._rd_buf = BufferedGramAccum(E, I) if (accel.is_gpu_device(dev) and E > 0 and I >= 256) else None
         if self._offloaded and E > 0:
             single_gu_b = int(ex.gate_up_proj[0].numel()) * int(ex.gate_up_proj.element_size())
             chunk_budget = min(2 << 30, int(getattr(ex, "_offload_chunk_budget_bytes", 4 << 30)))
@@ -1594,7 +1595,7 @@ ETAP_ACCUM_FORMAT = "fitq-etap-accum/1"
 
 
 def _packed_snapshot(x):
-    if not x.is_cuda:
+    if not accel.is_gpu_tensor(x):
         return pack_sym_f64(x)
     from fitq.convert.hout_fast import pack_sym_triu_fast
     n = x.shape[-1]
@@ -1662,13 +1663,13 @@ def _etap_group_budget_bytes(dev: torch.device, *, free_vram_override: int | Non
             return max(0, int(float(env_raw) * (1 << 30)))
         except ValueError:
             pass
-    if dev.type != "cuda":
+    if not accel.is_gpu_device(dev):
         return 2 << 30
     if free_vram_override is not None:
         free_v = max(0, int(free_vram_override))
     else:
         try:
-            free_v = int(torch.cuda.mem_get_info(dev)[0])
+            free_v = int(accel.mem_get_info(dev)[0])
         except Exception:
             free_v = 8 << 30
     return min(14 << 30, max(1 << 30, int(free_v * 0.45)))
@@ -1806,8 +1807,8 @@ def accumulate_loop_etap(
                 f.result()
         taps.clear()
         del grp[:]
-        if dev.type == "cuda" and len(groups) > 1:
-            torch.cuda.empty_cache()
+        if accel.is_gpu_device(dev) and len(groups) > 1:
+            accel.empty_cache(dev)
 
     route_cache.clear()
     return sum(p.stat().st_size for p in etap_dir.glob("*.pt"))

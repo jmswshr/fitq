@@ -10,9 +10,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 import os
 import threading
+from typing import Any
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.clock import packing_timer
 
 _ENABLE_PLAIN_TRITON = True
@@ -106,7 +108,7 @@ def _is_unmodified_quantize(q, expected_cls_fn) -> bool:
 
 def can_use_plain_triton(W: torch.Tensor, q, lazy: int) -> bool:
     """True when ``ldlq`` can execute ``Plain8Quantizer`` via Triton."""
-    if not (_ENABLE_PLAIN_TRITON and _HAS_TRITON and W.is_cuda and W.dim() == 2):
+    if not (_ENABLE_PLAIN_TRITON and _HAS_TRITON and accel.is_gpu_tensor(W) and W.dim() == 2):
         return False
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if not triton_cuda_arch_ok(W.device):
@@ -209,7 +211,7 @@ def ldlq_plain_triton(
     block_m = 32
     grid = ((n_out + block_m - 1) // block_m,)
 
-    with torch.cuda.device(dev), pmvit.deferred_status(every=32, allow_split_microbatch=True):
+    with accel.device_ctx(dev), pmvit.deferred_status(every=32, allow_split_microbatch=True):
         for i1 in range(0, n_in, B):
             i2 = min(i1 + B, n_in)
             bw = i2 - i1
@@ -275,7 +277,7 @@ def can_batch_onesided_jobs(jobs, quantize_many, lazy: int) -> bool:
 
     W0, H0, q0, _ = jobs[0]
     if not (
-        W0.is_cuda
+        accel.is_gpu_tensor(W0)
         and W0.dim() == 2
         and isinstance(q0, _TileTrellisQuantizer)
         and type(q0).fit_group is _TileTrellisQuantizer.fit_group
@@ -345,14 +347,14 @@ def can_pingpong_onesided(B: int, m: int, n: int, dev: torch.device, *, in_pingp
 
     Enforces ``B >= 16``, tile-count floor ``(B // 2) * (m // 16) >= 4 * n_sm``, and strict ``<= 45%`` live VRAM guard.
     """
-    if in_pingpong or dev.type != "cuda" or B < 16 or not _pingpong_enabled():
+    if in_pingpong or not accel.is_gpu_device(dev) or B < 16 or not _pingpong_enabled():
         return False
     from fitq.convert.pipe_accel import multistream_pack_enabled
     from fitq.convert.rounding import _cuda_avail_bytes
 
     if not multistream_pack_enabled():
         return False
-    n_sm = max(1, int(torch.cuda.get_device_properties(dev).multi_processor_count))
+    n_sm = accel.sm_count(dev)
     half = B // 2
     if half * (m // 16) < 4 * n_sm:
         return False
@@ -368,24 +370,24 @@ def _run_pingpong_halves(dev: torch.device, fn0, fn1, in_tensors0, in_tensors1):
     from fitq.convert.pipe_accel import _ensure_cuda_linalg_initialized, get_by_code_streams
 
     _ensure_cuda_linalg_initialized(dev)
-    main = torch.cuda.current_stream(dev)
+    main = accel.current_stream(dev)
     streams = get_by_code_streams(dev, 2)
     for st in streams:
         st.wait_stream(main)
     for t in in_tensors0:
-        if isinstance(t, torch.Tensor) and t.is_cuda:
+        if isinstance(t, torch.Tensor) and accel.is_gpu_tensor(t):
             t.record_stream(streams[0])
     for t in in_tensors1:
-        if isinstance(t, torch.Tensor) and t.is_cuda:
+        if isinstance(t, torch.Tensor) and accel.is_gpu_tensor(t):
             t.record_stream(streams[1])
 
     out: list = [None, None]
     errs: list[BaseException] = []
     lock = threading.Lock()
 
-    def _run(slot: int, fn, st: torch.cuda.Stream) -> None:
+    def _run(slot: int, fn, st: Any) -> None:
         try:
-            with torch.cuda.device(dev), torch.cuda.stream(st):
+            with accel.device_ctx(dev), accel.stream(st):
                 out[slot] = fn()
         except BaseException as exc:
             with lock:
@@ -450,9 +452,9 @@ def ldlq_multi_batched(
             pre_by_key.clear()
             if r0 is None or r1 is None:
                 return None
-            main = torch.cuda.current_stream(dev)
+            main = accel.current_stream(dev)
             for t in (*r0, *r1):
-                if isinstance(t, torch.Tensor) and t.is_cuda:
+                if isinstance(t, torch.Tensor) and accel.is_gpu_tensor(t):
                     t.record_stream(main)
             return list(r0) + list(r1)
 
@@ -611,7 +613,7 @@ def ldlq_multi_batched(
     from fitq.convert.trellis import _TileTrellisQuantizer
     from fitq.convert.runtime.build import cuda_fast_ops
 
-    ext = cuda_fast_ops(dev) if dev.type == "cuda" else None
+    ext = cuda_fast_ops(dev) if accel.is_gpu_device(dev) else None
     batched_refit_ok = (
         ext is not None
         and B >= 2

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import torch
+from fitq.convert.runtime import accel
 
 from fitq.convert.capture import _mm32
 from fitq.convert.quantizers import Plain8Quantizer
@@ -40,7 +41,7 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev, *, sidecar_store=
     D = arch.D
     H = torch.zeros(D, D, dtype=torch.float64, device=dev)
     n = 0
-    use_tc = torch.device(dev).type == "cuda"
+    use_tc = accel.is_gpu_device(dev)
 
     vm_all = getattr(stream, "valid_mask", None)
 
@@ -283,8 +284,8 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
             did = True
     finally:
         del Hq, Hd, head_chol, W
-        if str(dev).startswith("cuda"):
-            torch.cuda.empty_cache()
+        if accel.is_gpu_device(dev):
+            accel.empty_cache(dev)
     return did
 
 

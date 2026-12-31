@@ -43,6 +43,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from fitq.convert.runtime import accel
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.families._common import (
     HostTableCache,
@@ -451,7 +452,7 @@ class HyV4FlashAttention(nn.Module):
         q_chunk = 256
         # H_out differentiates a full row. Recompute each query chunk separately so the graph
         # never retains the score and softmax matrices for every chunk at once.
-        recompute = q.is_cuda and torch.is_grad_enabled() and q.requires_grad
+        recompute = accel.is_gpu_tensor(q) and torch.is_grad_enabled() and q.requires_grad
         out_chunks = []
         for q0 in range(0, seqlen, q_chunk):
             q1 = min(q0 + q_chunk, seqlen)

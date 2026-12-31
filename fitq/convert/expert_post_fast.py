@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.capture import expert_hessians, shrink_alpha
 from fitq.convert.expert_batch import (
     batch_expert_fast_wmse,
@@ -36,8 +37,8 @@ def fast_stats_active(ctx) -> bool:
 def yield_batch_cap(max_batch_exps: int, expert_chunk: int, I: int, D: int, dev) -> int:
     """Compute yield-responsive expert batch cap with SM tile-count floor ``B * R >= 8 * n_sm`` (bounded by VRAM)."""
     dev_obj = torch.device(dev)
-    if dev_obj.type == "cuda" and torch.cuda.is_available():
-        n_sm = max(1, int(torch.cuda.get_device_properties(dev_obj).multi_processor_count))
+    if accel.is_gpu_device(dev_obj) and accel.is_gpu_available():
+        n_sm = accel.sm_count(dev_obj)
     else:
         n_sm = 1
     r_eff = max(1, min(int(I), int(D)) // 16)
@@ -457,7 +458,7 @@ class ChunkAheadPrefetcher:
         else:
             # On unified-memory GPUs (e.g. GB10), avoid double-buffering unswappable CUDA allocations by default.
             env_allow = True
-            if self.dev.type == "cuda":
+            if accel.is_gpu_device(self.dev):
                 try:
                     from fitq.convert.runtime.compat import is_unified_memory_device
                     if is_unified_memory_device(self.dev):
@@ -466,19 +467,19 @@ class ChunkAheadPrefetcher:
                     pass
         self.enabled = bool(enabled and env_allow)
         self._pool: ThreadPoolExecutor | None = None
-        self._stream: torch.cuda.Stream | None = None
+        self._stream: Any = None
         self._slot: tuple[Any, Future] | None = None
         if self.enabled:
             self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitq-chunk-pf")
-            if self.dev.type == "cuda" and torch.cuda.is_available():
-                self._stream = torch.cuda.Stream(device=self.dev)
+            if accel.is_gpu_device(self.dev) and accel.is_gpu_available():
+                self._stream = accel.Stream(device=self.dev)
 
     def can_fit(self, est_bytes: int) -> bool:
         """True when ``est_bytes`` fits comfortably inside ``45%`` of live available VRAM
         (reserving >= 32 GiB free / 24 GiB OS headroom on unified-memory GPUs)."""
         if not self.enabled or self._pool is None:
             return False
-        if self.dev.type != "cuda":
+        if not accel.is_gpu_device(self.dev):
             return True
         avail_b = int(_cuda_avail_bytes(self.dev))
         try:
@@ -504,11 +505,11 @@ class ChunkAheadPrefetcher:
             self.get(self._slot[0])
         assert self._pool is not None
         if self._stream is not None:
-            main = torch.cuda.current_stream(self.dev)
+            main = accel.current_stream(self.dev)
             self._stream.wait_stream(main)
 
             def _run_cuda():
-                with torch.cuda.device(self.dev), torch.cuda.stream(self._stream):
+                with accel.device_ctx(self.dev), accel.stream(self._stream):
                     val = fn()
                     ev = self._stream.record_event()
                 return val, ev
@@ -525,8 +526,8 @@ class ChunkAheadPrefetcher:
         _, fut = self._slot
         self._slot = None
         val, ev = fut.result()
-        if ev is not None and self.dev.type == "cuda":
-            torch.cuda.current_stream(self.dev).wait_event(ev)
+        if ev is not None and accel.is_gpu_device(self.dev):
+            accel.current_stream(self.dev).wait_event(ev)
         return val
 
     def has(self, key: Any) -> bool:
@@ -609,7 +610,7 @@ def run_decoupled_expert_sweeps(
                     ctx.rots.get(f"{rk}.out.{kp}{xm}.{e_i}.down", D)
 
         est_chunk_b = lim_k * (D * I * 12 + (D * D * 8 if down else D * D * 4))
-        with ChunkAheadPrefetcher(dev, enabled=(len(kind_batches) > 1 and torch.device(dev).type == "cuda")) as pf:
+        with ChunkAheadPrefetcher(dev, enabled=(len(kind_batches) > 1 and accel.is_gpu_device(dev))) as pf:
             for kbi, kb in enumerate(kind_batches):
                 if chunks is not None:
                     chunks.before()
@@ -647,11 +648,11 @@ def run_decoupled_expert_sweeps(
                 for (_ok, oe), ot in tmp_got["orig"].items():
                     orig_by_e[int(oe)] = ot
                 del k_prep, res_k, tmp_got
-                if torch.device(dev).type == "cuda" and torch.cuda.is_available():
+                if accel.is_gpu_device(dev) and accel.is_gpu_available():
                     try:
                         from fitq.convert.runtime.compat import is_unified_memory_device
                         if is_unified_memory_device(torch.device(dev)):
-                            torch.cuda.empty_cache()
+                            accel.empty_cache(dev)
                     except Exception:
                         pass
 

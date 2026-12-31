@@ -44,7 +44,7 @@ _OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
 
 _MM_OUT_DTYPE_OK: bool | None = None
 _BMM_OUT_DTYPE_OK: bool | None = None
-_UNIFIED_MEM_CACHE: dict[int, bool] = {}
+_UNIFIED_MEM_CACHE: dict[tuple[str, int], bool] = {}
 _CUDA_CC_CACHE: dict[int, tuple[int, int]] = {}
 _CUDA_CC_QUERY_FN: Any = None
 
@@ -214,31 +214,41 @@ def release_unified_cuda_cache(dev=None) -> bool:
 
 
 def is_unified_memory_device(dev=None) -> bool:
-    """True when CUDA device ``dev`` shares unified system memory (e.g. NVIDIA GB10 / DGX Spark, Orin, Thor)."""
+    """True when GPU device ``dev`` shares unified system memory (NVIDIA GB10 / Orin / Thor, integrated Intel XPU)."""
     from fitq.convert.runtime.subprocess_orch import is_unified_memory_gpu_name
 
     if dev is None:
-        idx = int(torch.cuda.current_device())
+        kind = accel.gpu_device_type()
+        if kind == "cpu":
+            kind = "cuda"
+        idx = int((torch.xpu if kind == "xpu" else torch.cuda).current_device())
     elif isinstance(dev, int):
+        kind = accel.gpu_device_type()
+        if kind == "cpu":
+            kind = "cuda"
         idx = int(dev)
     else:
         d = torch.device(dev)
-        if d.type != "cuda":
+        if d.type not in ("cuda", "xpu"):
             return False
-        idx = int(torch.cuda.current_device()) if d.index is None else int(d.index)
-    cached = _UNIFIED_MEM_CACHE.get(idx)
+        kind = d.type
+        mod = torch.xpu if kind == "xpu" else torch.cuda
+        idx = int(mod.current_device()) if d.index is None else int(d.index)
+    key = (kind, idx)
+    cached = _UNIFIED_MEM_CACHE.get(key)
     if cached is not None:
         return cached
     is_uni = False
     try:
-        props = torch.cuda.get_device_properties(idx)
-        if bool(getattr(props, "is_integrated", False)):
+        mod = torch.xpu if kind == "xpu" else torch.cuda
+        props = mod.get_device_properties(idx)
+        if bool(getattr(props, "is_integrated", False) or getattr(props, "is_integrated_gpu", False)):
             is_uni = True
         elif is_unified_memory_gpu_name(str(getattr(props, "name", ""))):
             is_uni = True
     except Exception:
         is_uni = False
-    _UNIFIED_MEM_CACHE[idx] = is_uni
+    _UNIFIED_MEM_CACHE[key] = is_uni
     return is_uni
 
 
@@ -580,14 +590,15 @@ def mem_get_info(dev=None) -> tuple[int, int]:
     else:
         d = torch.device(dev)
         if d.type in ("cuda", "xpu") and d.index is None:
-            d = torch.device(d.type, int(accel.gpu_mod(d).current_device()))
+            d = torch.device(d.type, int((torch.xpu if d.type == "xpu" else torch.cuda).current_device()))
+    mod = torch.xpu if d.type == "xpu" else torch.cuda
     if is_unified_memory_device(d):
         cuda_free, cuda_total = 0, 0
         try:
-            cuda_free, cuda_total = accel.mem_get_info(d)
+            cuda_free, cuda_total = mod.mem_get_info(d)
         except Exception:
             try:
-                cuda_total = int(accel.get_device_properties(d).total_memory)
+                cuda_total = int(mod.get_device_properties(d).total_memory)
             except Exception:
                 cuda_total = 0
         host_tot: int | None = None
@@ -607,15 +618,15 @@ def mem_get_info(dev=None) -> tuple[int, int]:
         else:
             free = int(cuda_free)
     else:
-        free, total = accel.mem_get_info(d)
+        free, total = mod.mem_get_info(d)
         card_free = _amdgpu_card_free(d, hip_total=total)
         if card_free is not None:
             free = min(free, card_free)
     try:
-        frac = float(accel.get_per_process_memory_fraction(d))
+        frac = float(mod.get_per_process_memory_fraction(d))
     except (AttributeError, AssertionError, RuntimeError, TypeError):
         frac = 1.0
     if not (0.0 < frac < 1.0):
         return int(free), int(total)
     cap = int(total * frac)
-    return int(max(0, min(free, cap - accel.memory_reserved(d)))), cap
+    return int(max(0, min(free, cap - mod.memory_reserved(d)))), cap

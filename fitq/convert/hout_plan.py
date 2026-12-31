@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms, reference_gdn_reserve
@@ -206,11 +207,11 @@ def _seg_grad_window(arch, n_layers_seg: int, seq_len: int, dev, max_window: int
     if max_window is not None:
         return max(1, min(m, int(max_window)))
     d = torch.device(dev)
-    if d.type != "cuda" or not torch.cuda.is_available():
+    if not accel.is_gpu_device(d) or not accel.is_gpu_available():
         return m
     try:
         free_vram, _ = _cap_mem_get_info(d)
-        cached_free = max(0, int(torch.cuda.memory_reserved(d)) - int(torch.cuda.memory_allocated(d)))
+        cached_free = max(0, int(accel.memory_reserved(d)) - int(accel.memory_allocated(d)))
     except Exception:
         return m
     avail = int(free_vram) + cached_free
@@ -833,7 +834,7 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
         (chunk_rows is not None and chunk_rows < n_rows, "row-chunking is active"),
         (_is_looped(arch) or _has_history(arch), "looped / history-carried architecture"),
         (getattr(arch, "offload_experts", "auto") == "always", "--offload-experts always"),
-        (torch.device(arch.dev).type != "cuda" or not torch.cuda.is_available(), "non-CUDA device"),
+        (not accel.is_gpu_device(arch.dev) or not accel.is_gpu_available(), "non-GPU device"),
     ):
         if cond:
             log(f"hout: --segment auto -> 1 ({reason})")
@@ -860,7 +861,7 @@ def select_sticky_fp64_names(module, candidate_names, dev) -> frozenset[str]:
     if not cands:
         return frozenset()
     d = torch.device(dev)
-    if d.type != "cuda" or not torch.cuda.is_available():
+    if not accel.is_gpu_device(d) or not accel.is_gpu_available():
         return frozenset(cands)
     free_b, _ = _cap_mem_get_info(d)
     budget = int(max(0, int(free_b) - (8 << 30)) * 0.35)

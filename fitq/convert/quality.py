@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.format.hadamard import unrotate_weight
 from fitq.format.records import PackedTensor, Plain8Tensor, SignVector
 
@@ -21,7 +22,7 @@ def record_weight(rec, signs: dict, device) -> torch.Tensor:
         snap = read_code_set(rec.code["code"], SNAPSHOT, V=rec.code.get("V"), centre=rec.code.get("centre"))
         cc = code_choice(rec.code["code"], snapshot=snap)
         st_dev = rec.states.to(device=device, dtype=torch.int64)
-        if torch.device(device).type == "cuda":
+        if accel.is_gpu_device(device):
             qb = cc.pm.qbytes(st_dev.reshape(-1, st_dev.shape[-1])).reshape(*st_dev.shape, cc.V)
         else:
             qb = cc.qbytes_cpu(st_dev)

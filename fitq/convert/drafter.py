@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import torch
 
+from fitq.convert.runtime import accel
+
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
 PACKED_KINDS = ("fq4", "fq5", "fq6")
 KINDS = ("exact", "int8", "plain8") + PACKED_KINDS
@@ -333,7 +335,7 @@ def rounded(
         q = choice.quantizer(name, fp32_scales=fp32_scales)
         q.fit(Wr, None)
         q.fit_group(Wr, 0)
-        if Wr.is_cuda:
+        if accel.is_gpu_tensor(Wr):
             Qr = q.quantize(Wr, 0)
             st = q.last_states
         else:
@@ -447,13 +449,16 @@ def convert(
         linear = "plain8"
     fp32_scales = True
     if device == "auto":
-        dev = "cuda" if (linear in PACKED_KINDS and torch.cuda.is_available()) else "cpu"
-    elif device in ("cpu", "cuda"):
-        if device == "cuda" and not torch.cuda.is_available():
+        dev = accel.gpu_device_type() if (linear in PACKED_KINDS and accel.is_gpu_available()) else "cpu"
+    elif device in ("cpu", "cuda", "xpu"):
+        kind = accel.gpu_device_type()
+        if device == "cuda" and kind != "cuda":
             raise SystemExit("--device cuda requested, but CUDA is not available")
+        if device == "xpu" and kind != "xpu":
+            raise SystemExit("--device xpu requested, but Intel XPU is not available")
         dev = device
     else:
-        raise SystemExit(f"--device {device}: auto, cpu or cuda")
+        raise SystemExit(f"--device {device}: auto, cpu, cuda or xpu")
     if starts is None:
         starts = 1
     if starts not in (1, 2, 4):
@@ -658,7 +663,7 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help="Cap input Hadamard block size (default: 1 unrotated for plain8; 128 for fq4/fq5/fq6)",
     )
-    g_adv.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    g_adv.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda", "xpu"))
     g_adv.add_argument(
         "--pin-target-weights",
         action="store_true",

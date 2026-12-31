@@ -35,6 +35,7 @@ from pathlib import Path
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.driver_workers import (
     CaptureShardCoordinator,
     ChunkStore as _BaseChunkStore,
@@ -1737,8 +1738,8 @@ def _main(argv=None):
                     if hooks is not None:
                         hooks.H.clear()
                         hooks = None
-                        if dev.startswith("cuda"):
-                            torch.cuda.empty_cache()
+                        if accel.is_gpu_device(dev):
+                            accel.empty_cache(dev)
                     prof.stop(_ps)
                 if fuse_up and "t" in utap:
                     _keep64 = {k for k, v in hres["H"].items() if v.dtype == torch.float64}
@@ -1897,8 +1898,8 @@ def _main(argv=None):
     worker_coord.clear_layer()
     from fitq.convert.enc.pmvit import clear_workspaces
     clear_workspaces()
-    if dev.startswith("cuda"):
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(dev):
+        accel.empty_cache(dev)
     if a.dense_only:
         set_phase(RunPhase.DENSE_CHECKED)
         log(f"--dense-only: layers {a.layers} checked (work/quality.json), no file written")
@@ -1943,8 +1944,8 @@ def _main(argv=None):
             hres_m = hooks.result()
             hooks.H.clear()
             hooks = None
-            if dev.startswith("cuda"):
-                torch.cuda.empty_cache()
+            if accel.is_gpu_device(dev):
+                accel.empty_cache(dev)
         if a.expert_workers and exm is not None:
             _save_calls_file(recd.calls, tdir / "capture" / "MTP.calls.pt", a.capture_spill)
         hm = hsrc.mtp() if (hsrc is not None and not _fh_no_mtp) else {"dense": None, "experts": None}
@@ -2013,8 +2014,8 @@ def _main(argv=None):
         ends = {"records": [], "stats": {}}
         set_phase(RunPhase.WRITE)
     clear_workspaces()
-    if dev.startswith("cuda"):
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(dev):
+        accel.empty_cache(dev)
 
     # Reclaim streams (+ capture + remaining internal hout) BEFORE encode_tables writes TABLE.parts/.
     if not a.keep_work and not partial and not a.record_to and not a.round_from:

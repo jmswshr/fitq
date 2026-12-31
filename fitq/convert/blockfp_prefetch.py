@@ -24,6 +24,7 @@ import re
 from typing import Any, Callable
 
 from fitq._lazy import lazy_torch
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import is_unified_memory_device, mem_get_info as _cap_mem_get_info
 
 torch: Any = lazy_torch()
@@ -72,8 +73,8 @@ def resolve_arch_device(arch, dev: Any = None) -> torch.device | None:
     if raw is None:
         return None
     d = raw if isinstance(raw, torch.device) else torch.device(raw)
-    if d.type == "cuda" and d.index is None and torch.cuda.is_available():
-        d = torch.device("cuda", torch.cuda.current_device())
+    if accel.is_gpu_device(d) and d.index is None and accel.is_gpu_available():
+        d = torch.device(d.type, accel.current_device(d))
     return d
 
 
@@ -98,7 +99,7 @@ def measure_module_device_bytes(mod) -> tuple[int, int]:
         if t.device.type == "meta":
             continue
         nb = int(t.numel()) * int(t.element_size())
-        if t.device.type == "cuda":
+        if accel.is_gpu_device(t.device):
             gpu_b += nb
         elif t.device.type == "cpu":
             if getattr(t, "_fitq_ro_mmap", False) or getattr(t, "_fitq_shared_expert", False):
@@ -196,12 +197,12 @@ def can_async_gpu_prefetch(
         return False, "env_disabled"
 
     if not allow_mock_device:
-        if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+        if dev is None or not accel.is_gpu_device(dev) or not accel.is_gpu_available():
             return False, "non_cuda"
 
     is_uni = unified_override
     if is_uni is None:
-        if dev is not None and dev.type == "cuda" and torch.cuda.is_available():
+        if dev is not None and accel.is_gpu_device(dev) and accel.is_gpu_available():
             try:
                 is_uni = bool(is_unified_memory_device(dev))
             except Exception:
@@ -214,11 +215,11 @@ def can_async_gpu_prefetch(
     free_b = free_vram_bytes_override
     total_b = total_vram_bytes_override
     if free_b is None or total_b is None:
-        if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+        if dev is None or not accel.is_gpu_device(dev) or not accel.is_gpu_available():
             return False, "non_cuda"
         try:
             raw_free, raw_total = _cap_mem_get_info(dev)
-            cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+            cached_free = max(0, int(accel.memory_reserved(dev)) - int(accel.memory_allocated(dev)))
             if free_b is None:
                 free_b = int(raw_free) + cached_free
             if total_b is None:
@@ -278,7 +279,7 @@ def describe_blockfp_prefetch_status(
 
 def _record_module_stream(mod, stream: Any, *, record_hook: Callable[[Any, Any], None] | None = None) -> None:
     for t in _iter_module_tensors(mod):
-        if t.is_cuda:
+        if accel.is_gpu_tensor(t):
             t.record_stream(stream)
         elif record_hook is not None:
             record_hook(t, stream)
@@ -376,14 +377,14 @@ class AsyncBlockFPPrefetcher:
             self._last_cpu_bytes = cpu_b
 
     def _is_real_cuda(self) -> bool:
-        return bool(self._dev is not None and self._dev.type == "cuda" and torch.cuda.is_available())
+        return bool(self._dev is not None and accel.is_gpu_device(self._dev) and accel.is_gpu_available())
 
     def _ensure_stream_and_pool(self) -> Any:
         if self._stream is None:
             if self._stream_factory is not None:
                 self._stream = self._stream_factory(self._dev)
             else:
-                self._stream = torch.cuda.Stream(device=self._dev)
+                self._stream = accel.Stream(device=self._dev)
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=self._thread_prefix)
         return self._stream
@@ -391,17 +392,17 @@ class AsyncBlockFPPrefetcher:
     def _current_stream(self) -> Any:
         if self._current_stream_fn is not None:
             return self._current_stream_fn(self._dev)
-        return torch.cuda.current_stream(self._dev)
+        return accel.current_stream(self._dev)
 
     def _make_event(self) -> Any:
         if self._event_factory is not None:
             return self._event_factory()
-        return torch.cuda.Event()
+        return accel.Event()
 
     def _stream_ctx(self, stream: Any):
         if self._stream_ctx_fn is not None:
             return self._stream_ctx_fn(stream)
-        return torch.cuda.stream(stream)
+        return accel.stream(stream)
 
     def _warm_luts_on_main_stream(self) -> Any | None:
         """Ensure GPU LUT caches are materialized on the main stream before decode_stream reads them."""
@@ -437,7 +438,7 @@ class AsyncBlockFPPrefetcher:
 
     def _worker_build(self, l: int, stream: Any, ready_ev: Any | None) -> _PrefetchedLayer:
         if self._is_real_cuda() and self._dev is not None:
-            torch.cuda.set_device(self._dev)
+            accel.set_device(self._dev)
         raw = self.arch.read_layer(l, getattr(self.arch, "read_pool", None))
         mod = None
         try:
@@ -449,7 +450,7 @@ class AsyncBlockFPPrefetcher:
                     done_ev = self._make_event()
                     done_ev.record(stream)
             return _PrefetchedLayer(layer_idx=l, module=mod, raw=None, done_event=done_ev, oom_fallback=False)
-        except torch.cuda.OutOfMemoryError:
+        except accel.OOM_ERRORS:
             _release_module_safely(self.arch, mod)
             mod = None
             try:
@@ -457,8 +458,8 @@ class AsyncBlockFPPrefetcher:
                     stream.synchronize()
             except Exception:
                 pass
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if accel.is_gpu_available():
+                accel.empty_cache(self._dev)
             return _PrefetchedLayer(layer_idx=l, module=None, raw=raw, done_event=None, oom_fallback=True)
         except Exception:
             _release_module_safely(self.arch, mod)

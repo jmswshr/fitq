@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.dense_io import BoundedLayerPrefetcher
 from fitq.convert.runtime.workers import live_workers
 
@@ -196,7 +197,7 @@ def can_superbatch_offloaded_capture(ex, *, recd=None, with_up: bool = False, de
     dev_t = torch.device(device) if device is not None else torch.device("cpu")
     is_offloaded = bool(
         (ex.gate_up_proj.device.type == "cpu" or getattr(ex, "_offload_experts", False))
-        and (dev_t.type == "cuda" or raw_env in _ENABLED_ENV)
+        and (accel.is_gpu_device(dev_t) or raw_env in _ENABLED_ENV)
     )
     return is_offloaded
 
@@ -204,11 +205,11 @@ def can_superbatch_offloaded_capture(ex, *, recd=None, with_up: bool = False, de
 def _eval_batch_with_oom_split(batch_fn, ex, calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], dev):
     try:
         return batch_fn(ex, calls, dev=dev)
-    except torch.cuda.OutOfMemoryError:
+    except accel.OOM_ERRORS:
         if len(calls) <= 1:
             raise
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if accel.is_gpu_available():
+        accel.empty_cache(dev)
     mid = len(calls) // 2
     return _eval_batch_with_oom_split(batch_fn, ex, calls[:mid], dev) + _eval_batch_with_oom_split(
         batch_fn, ex, calls[mid:], dev
@@ -783,7 +784,7 @@ class DriverLayerPrefetcher:
             bfp_kw = dict(bfp_prefetch_kwargs or {})
             bfp_dev = resolve_arch_device(arch, dev)
             allow_mock = bool(bfp_kw.get("allow_mock_device", False))
-            if arch_has_blockfp(arch) and (allow_mock or (bfp_dev is not None and bfp_dev.type == "cuda")):
+            if arch_has_blockfp(arch) and (allow_mock or (bfp_dev is not None and accel.is_gpu_device(bfp_dev))):
                 self._bfp = AsyncBlockFPPrefetcher(
                     arch,
                     dev=bfp_dev,

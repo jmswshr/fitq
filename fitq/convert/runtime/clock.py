@@ -27,6 +27,7 @@ from pathlib import Path
 
 import torch
 
+from fitq.convert.runtime import accel
 FORMAT = "convclock/1"
 PHASES = ("statistics", "capture", "rounding", "packing", "writing", "other")
 _PACK = [0.0]   # seconds inside code encoders in this process, resolved (packing_seconds)
@@ -44,7 +45,7 @@ def packing_timer(device):
     synchronisation (avoiding idle stalls while queueing wavefront targets and keeping concurrent rounding streams
     unblocked); resolved by packing_seconds() as the union of the calls' intervals (overlapping calls count once).
     Nothing here changes any result."""
-    if torch.device(device).type != "cuda":
+    if not accel.is_gpu_device(device):
         t = time.perf_counter()
         try:
             yield
@@ -52,7 +53,7 @@ def packing_timer(device):
             with _PLOCK:
                 _PACK[0] += time.perf_counter() - t
         return
-    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s, e = accel.Event(enable_timing=True), accel.Event(enable_timing=True)
     s.record()
     try:
         yield
@@ -89,11 +90,11 @@ def packing_seconds() -> float:
 
 
 def _power_cap_w(device) -> float | None:
-    if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+    if torch.device(device).type != "cuda" or not accel.is_gpu_available():
         return None
     if getattr(torch.version, "hip", None):
         return None
-    p = torch.cuda.get_device_properties(torch.device(device))
+    p = accel.get_device_properties(torch.device(device))
     bus_id = getattr(p, "pci_bus_id", None)
     dev_id = getattr(p, "pci_device_id", None)
     if bus_id is None or dev_id is None:
@@ -133,7 +134,7 @@ class Clock:
         self.t0 = t0
         self.job = dict(start=datetime.fromtimestamp(t0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), end=utc(),
                         host=platform.node(), pid=os.getpid(),
-                        gpu=torch.cuda.get_device_name(torch.device(device)) if device.startswith("cuda") else None,
+                        gpu=accel.get_device_name(torch.device(device)) if accel.is_gpu_device(device) else None,
                         cards=1, power_cap_w=_power_cap_w(device), site=site_name,
                         phases={k: 0.0 for k in PHASES})
         self._pending = {"weights_packed": 0}

@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 import torch
+from fitq.convert.runtime import accel
 
 from fitq.convert.capture import (
     CompactTail,
@@ -112,7 +113,7 @@ class SharedCholeskyCache:
         got = self._base.get(hid)
         if got is not None:
             return got
-        if H.device.type == "cuda" and should_use_cpu_cholesky(H.device, int(H.shape[-1])):
+        if accel.is_gpu_device(H.device) and should_use_cpu_cholesky(H.device, int(H.shape[-1])):
             dead, U, _ = precompute_ldlq_cpu_single(H, self.damp, 1, what, mode=hinv_mode(), err_cls=HessianError)
             self._base[hid] = (dead, U)
             return dead, U
@@ -143,7 +144,7 @@ class SharedCholeskyCache:
 
     def precompute_base_batch(self, Hs: list[torch.Tensor], whats: list[str], d: int = 16) -> None:
         """Warm cache in one batched GPU Cholesky call when multiple same-shape CUDA Hessians exist."""
-        if len(Hs) < 2 or Hs[0].device.type != "cuda":
+        if len(Hs) < 2 or not accel.is_gpu_device(Hs[0].device):
             return
         n = int(Hs[0].shape[0])
         if any(id(h) in self._base or tuple(h.shape) != (n, n) for h in Hs):
@@ -350,7 +351,7 @@ def round_dense_multi(
     """Quantize dense linears for all outputs in one shared pass with Cholesky reuse & code deduplication."""
     ctx0 = ctxs[0]
     dev = ctx0.device
-    is_cuda = torch.device(dev).type == "cuda"
+    is_cuda = accel.is_gpu_device(dev)
     names = _validate_dense_linears(layer, pfx, hres)
     n_tok = int(hres.get("n_tok") or max(hres.get("n", {}).values(), default=0))
     ck = ctx0.settings.checkpoint_local if ctx0.settings is not None else (lambda n: n)
@@ -539,7 +540,7 @@ def round_dense_multi(
         hq_cache.clear()
         if slim_vram:
             h_gpu.clear()
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
         prof.stop(_ps)
 
         def _vkey(name: str, eo: dict, oi: int, c_i: LayerCtx) -> tuple:
@@ -685,7 +686,7 @@ def round_dense_multi(
         chol_cache.clear()
         h_gpu.clear()
         if slim_vram:
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
 
     if stats_acc is not None:
         stats_acc["dense_unique"] = stats_acc.get("dense_unique", 0) + n_unique
@@ -1110,7 +1111,7 @@ def round_experts_multi(
                         sh_idxs = [i for i in range(n_sub) if any_need_shared[i]]
                         if sh_idxs:
                             hops_b = Ho_shared_prep.prepare_batch([meta_e[i][4][0] for i in sh_idxs])
-                            if len(hops_b) >= 2 and hops_b[0].is_cuda:
+                            if len(hops_b) >= 2 and accel.is_gpu_tensor(hops_b[0]):
                                 uos_b = hinv_chol_batch(
                                     torch.stack(hops_b, dim=0),
                                     [f"{meta_e[i][2]}: output factor" for i in sh_idxs],

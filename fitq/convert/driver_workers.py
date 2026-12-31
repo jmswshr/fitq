@@ -19,6 +19,7 @@ from typing import Callable
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.capture_accel import (
     AffinityThreadPlan,
@@ -707,11 +708,15 @@ class CaptureShardCoordinator:
             self._active_accum_dirs.discard(ad)
 
     def card_lock(self):
-        if not self.dev.startswith("cuda"):
+        if not accel.is_gpu_device(self.dev):
             return contextlib.nullcontext()
         import fcntl
         self.shard_root.mkdir(parents=True, exist_ok=True)
-        f = open(self.shard_root / f"card.{torch.cuda.get_device_properties(torch.device(self.dev)).uuid}.lock", "a")
+        props = accel.get_device_properties(self.dev)
+        uuid = getattr(props, "uuid", None)
+        if isinstance(uuid, (bytes, bytearray)):
+            uuid = uuid.hex()
+        f = open(self.shard_root / f"card.{uuid}.lock", "a")
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1158,17 +1163,17 @@ class CaptureShardCoordinator:
             if idle_work_fn is None:
                 return False
             dev_t = torch.device(self.dev)
-            if dev_t.type != "cuda" or not torch.cuda.is_available():
+            if not accel.is_gpu_device(dev_t) or not accel.is_gpu_available():
                 return True
             try:
                 from fitq.convert.runtime.compat import is_unified_memory_device
-                free_b, _ = torch.cuda.mem_get_info(dev_t)
-                cached_free_b = max(0, int(torch.cuda.memory_reserved(dev_t)) - int(torch.cuda.memory_allocated(dev_t)))
+                free_b, _ = accel.mem_get_info(dev_t)
+                cached_free_b = max(0, int(accel.memory_reserved(dev_t)) - int(accel.memory_allocated(dev_t)))
                 avail_b = int(free_b) + cached_free_b
                 layer_gpu_b = sum(
                     int(p.numel()) * int(p.element_size())
                     for p in layer.parameters()
-                    if p.device.type == "cuda"
+                    if accel.is_gpu_device(p.device)
                 )
                 min_need = max(8 << 30, int(layer_gpu_b * 2.5))
                 if avail_b < min_need:
@@ -1467,7 +1472,7 @@ class WorkerCoordinator:
         if not isinstance(hd, dict) or not hd:
             return False
         dev_t = torch.device(self.dev)
-        if dev_t.type != "cuda" or not torch.cuda.is_available():
+        if not accel.is_gpu_device(dev_t) or not accel.is_gpu_available():
             return False
         max_w = 0
         for v in hd.values():
@@ -1522,7 +1527,7 @@ class WorkerCoordinator:
             return 1
         want = 3 if (per_worker_ram is None or per_worker_ram >= (3 * est_b + (8 << 30))) else 2
         dev_t = torch.device(self.dev)
-        if dev_t.type == "cuda" and torch.cuda.is_available():
+        if accel.is_gpu_device(dev_t) and accel.is_gpu_available():
             try:
                 free_vram, _ = _cap_mem_get_info(dev_t)
                 if int(free_vram) < max(8 << 30, 3 * est_b):
@@ -1574,8 +1579,8 @@ class WorkerCoordinator:
         clear_workspaces()
         gc.collect()
         dev_t = torch.device(self.dev)
-        if dev_t.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if accel.is_gpu_device(dev_t) and accel.is_gpu_available():
+            accel.empty_cache(dev_t)
             release_pinned_host_cache()
         else:
             free_cuda_mem(dev_t, min_free_gib=16.0)

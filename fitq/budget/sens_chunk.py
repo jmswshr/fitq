@@ -16,6 +16,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from fitq.convert.runtime import accel
+
 CHUNK_CKPT_SCHEMA = "fitq-fisher-chunk-ckpt/1"
 
 _HIGH_VRAM_DISCRETE_BYTES = 76 << 30  # 80 GB discrete GPUs with ECC report ~79.3 GiB
@@ -520,13 +522,13 @@ def _resolve_vram_and_unified(
     unified_override: bool | None = None,
 ) -> tuple[int | None, bool]:
     vram_tot = vram_total_bytes
-    if vram_tot is None and dev.type == "cuda" and torch.cuda.is_available():
+    if vram_tot is None and accel.is_gpu_device(dev) and accel.is_gpu_available():
         try:
-            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            vram_tot = int(accel.get_device_properties(dev).total_memory)
         except Exception:
             vram_tot = None
     is_uni = unified_override
-    if is_uni is None and dev.type == "cuda":
+    if is_uni is None and accel.is_gpu_device(dev):
         try:
             from fitq.convert.runtime.compat import is_unified_memory_device
 
@@ -594,7 +596,7 @@ def should_stage_g_cur_on_cpu(
     spilling multi-GiB ``G_cur`` onto constrained host/container RAM while ample VRAM sits idle.
     On unified-memory devices (where CPU and GPU share one physical RAM pool), keeps ``G_cur`` single-copy on ``dev``.
     """
-    if dev.type != "cuda":
+    if not accel.is_gpu_device(dev):
         return False
     env_raw = os.environ.get("FITQ_FISHER_GCUR_CPU", "auto").strip().lower()
     if env_raw in ("0", "off", "false", "no"):
@@ -716,7 +718,7 @@ def choose_spill_chunk_rows(
     if compact_history and not forced and not huge_layer_vram:
         return False, int(ram_chunk_rows)
 
-    is_cuda = dev.type == "cuda"
+    is_cuda = accel.is_gpu_device(dev)
     vram_tot, is_uni = _resolve_vram_and_unified(
         dev, vram_total_bytes=vram_total_bytes, unified_override=unified_override
     )
@@ -1125,7 +1127,7 @@ def choose_fisher_chunk_and_batch(
     target_bwd_bs: int | None = None,
 ) -> tuple[int, int]:
     """Choose ``(chunk_rows, bwd_bs)`` balancing host RAM, ``G_cur`` VRAM, and layer-rebuild amortization."""
-    is_cuda = dev.type == "cuda"
+    is_cuda = accel.is_gpu_device(dev)
     chunk_rows = max(1, min(int(B), 16 if (is_cuda and S >= 1024) else 8))
     if target_bwd_bs is not None and int(target_bwd_bs) > 0:
         bwd_bs = max(1, min(chunk_rows, int(target_bwd_bs)))
@@ -1141,9 +1143,9 @@ def choose_fisher_chunk_and_batch(
 
     if is_cuda and carry_w > 0 and n_probes > 0 and S > 0:
         vram_tot = vram_total_bytes
-        if vram_tot is None and torch.cuda.is_available():
+        if vram_tot is None and accel.is_gpu_available():
             try:
-                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+                vram_tot = int(accel.get_device_properties(dev).total_memory)
             except Exception:
                 vram_tot = None
         if vram_tot is not None and vram_tot > 0:
@@ -1188,12 +1190,12 @@ def choose_fisher_fwd_bs(
             return max(1, min(int(chunk_rows), int(env_raw.strip())))
         except ValueError:
             pass
-    if not (is_offloaded or huge_layer_vram) or dev.type != "cuda" or int(chunk_rows) <= int(bwd_bs):
+    if not (is_offloaded or huge_layer_vram) or not accel.is_gpu_device(dev) or int(chunk_rows) <= int(bwd_bs):
         return int(bwd_bs)
     vram_tot = vram_total_bytes
-    if vram_tot is None and torch.cuda.is_available():
+    if vram_tot is None and accel.is_gpu_available():
         try:
-            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            vram_tot = int(accel.get_device_properties(dev).total_memory)
         except Exception:
             vram_tot = None
     if vram_tot is None:

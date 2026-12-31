@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 _UNIFIED_TIGHT_RAM_BYTES = 140 << 30
 
 
@@ -97,14 +98,14 @@ def _resolve_unified_pool_bytes(
 ) -> tuple[bool, int | None, int | None]:
     """Return ``(is_unified, vram_total_bytes, unified_pool_bytes_per_shard)``."""
     vram_tot = vram_total_bytes
-    if vram_tot is None and dev is not None and dev.type == "cuda" and torch.cuda.is_available():
+    if vram_tot is None and dev is not None and accel.is_gpu_device(dev) and accel.is_gpu_available():
         try:
-            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            vram_tot = int(accel.get_device_properties(dev).total_memory)
         except Exception:
             vram_tot = None
     is_uni = unified_override
     if is_uni is None:
-        if dev is not None and dev.type == "cuda":
+        if dev is not None and accel.is_gpu_device(dev):
             try:
                 from fitq.convert.runtime.compat import is_unified_memory_device
 
@@ -299,7 +300,7 @@ def choose_fisher_bwd_bs(
             return max(1, int(raw.strip()))
         except ValueError:
             pass
-    if dev.type != "cuda":
+    if not accel.is_gpu_device(dev):
         return 2
     is_uni, vram_tot, uni_pool_b = _resolve_unified_pool_bytes(
         dev,
@@ -422,7 +423,7 @@ def choose_offload_expert_chunk(
     """
     if explicit_chunk is not None:
         return max(1, int(explicit_chunk))
-    if not huge_layer_vram or dev.type != "cuda" or int(n_experts) <= 0:
+    if not huge_layer_vram or not accel.is_gpu_device(dev) or int(n_experts) <= 0:
         return None
     is_uni, _vram_tot, uni_pool_b = _resolve_unified_pool_bytes(
         dev,
@@ -469,7 +470,7 @@ def stage_clean_experts_on_gpu(
     if (
         raw in ("0", "false", "no", "off")
         or ex_mod is None
-        or dev.type != "cuda"
+        or not accel.is_gpu_device(dev)
         or not isinstance(getattr(ex_mod, "gate_up_proj", None), torch.Tensor)
         or not isinstance(getattr(ex_mod, "down_proj", None), torch.Tensor)
         or ex_mod.gate_up_proj.device.type != "cpu"
@@ -496,14 +497,14 @@ def stage_clean_experts_on_gpu(
     reserve_b = max(14 << 30, int(bwd_bs) * (3584 << 20))
     free_b = free_vram_override
     if free_b is None:
-        if not torch.cuda.is_available():
+        if not accel.is_gpu_available():
             yield False
             return
         try:
-            free_b = int(torch.cuda.mem_get_info(dev)[0])
+            free_b = int(accel.mem_get_info(dev)[0])
             if free_b < clean_b + reserve_b:
-                torch.cuda.empty_cache()
-                free_b = int(torch.cuda.mem_get_info(dev)[0])
+                accel.empty_cache(dev)
+                free_b = int(accel.mem_get_info(dev)[0])
         except Exception:
             yield False
             return
@@ -527,14 +528,14 @@ def stage_clean_experts_on_gpu(
         ex_mod.down_proj.data = dn_gpu
         if had_offload_attr:
             ex_mod._offload_experts = False
-    except torch.cuda.OutOfMemoryError:
+    except accel.OOM_ERRORS:
         ex_mod.gate_up_proj.data = orig_gu
         ex_mod.down_proj.data = orig_dn
         if had_offload_attr:
             ex_mod._offload_experts = orig_offload
         del gu_gpu, dn_gpu
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if accel.is_gpu_available():
+            accel.empty_cache(dev)
         yield False
         return
     try:
@@ -627,9 +628,9 @@ def choose_fisher_ple_hoist(
         return "chunk", budget_b
     if is_uni and huge_layer_vram:
         vram_tot = vram_total_bytes
-        if vram_tot is None and dev.type == "cuda" and torch.cuda.is_available():
+        if vram_tot is None and accel.is_gpu_device(dev) and accel.is_gpu_available():
             try:
-                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+                vram_tot = int(accel.get_device_properties(dev).total_memory)
             except Exception:
                 vram_tot = None
         uni_ram_b = (
@@ -872,8 +873,8 @@ def populate_deferred_expert_standins(
             continue
         ex_W = params_by_uid[ex_uid][0].data
         ex_seed = _unit_seed(ex_uid, seed)
-        if dev.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if accel.is_gpu_device(dev) and accel.is_gpu_available():
+            accel.empty_cache(dev)
         kw = dict(seed=ex_seed, rot_out=True, rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev)
         if target_dev is not None:
             kw["out_dev"] = target_dev
@@ -964,7 +965,7 @@ def _eval_expert_chunk_parts(
         empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
         empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
         return empty_h, empty_y
-    if x_c.is_cuda and w_gu_c.is_cuda and w_dn_c.is_cuda:
+    if accel.is_gpu_tensor(x_c) and accel.is_gpu_tensor(w_gu_c) and accel.is_gpu_tensor(w_dn_c):
         gu = _gmm(x_c, w_gu_c.transpose(-2, -1), offs_loc)
         h = apply_expert_gate(ex_mod, gu, inter_dim)
         y = _gmm(h, w_dn_c.transpose(-2, -1), offs_loc)
@@ -1001,7 +1002,7 @@ def _eval_expert_chunk_down(
 
     if h_c.shape[0] == 0:
         return torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
-    if h_c.is_cuda and w_dn_c.is_cuda:
+    if accel.is_gpu_tensor(h_c) and accel.is_gpu_tensor(w_dn_c):
         return _gmm(h_c, w_dn_c.transpose(-2, -1), offs_loc)
     y_parts: list[torch.Tensor] = []
     s = 0
@@ -1244,7 +1245,7 @@ def _eval_fused_experts_sorted(
     inter_dim = int(w_dn.shape[-1])
     if x_sorted.shape[0] == 0:
         return torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
-    if x_sorted.is_cuda and w_gu.is_cuda and w_dn.is_cuda:
+    if accel.is_gpu_tensor(x_sorted) and accel.is_gpu_tensor(w_gu) and accel.is_gpu_tensor(w_dn):
         gu = _gmm(x_sorted, w_gu.transpose(-2, -1), offs)
         h = apply_expert_gate(ex_mod, gu, inter_dim)
         return _gmm(h, w_dn.transpose(-2, -1), offs) * wts_sorted[:, None]

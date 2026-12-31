@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.cholesky import (
     AsyncCholeskyPrefetcher,
     CholeskyPrefetcher,
@@ -131,7 +132,7 @@ def _dev_index(vals: list, dev) -> torch.Tensor:
     """int64 index tensor of host ints on `dev` without a host-device synchronisation (pinned staging, asynchronous
     copy); the same values as torch.tensor(vals, device=dev)."""
     t = torch.tensor(vals, dtype=torch.int64)
-    if torch.device(dev).type != "cuda":
+    if not accel.is_gpu_device(dev):
         return t.to(dev)
     return t.pin_memory().to(dev, non_blocking=True)
 
@@ -222,7 +223,7 @@ def precompute_twosided_in_batch(
         labels = list(whats)
     if B == 0:
         return []
-    if B == 1 or Hs[0].device.type != "cuda":
+    if B == 1 or not accel.is_gpu_device(Hs[0].device):
         return [precompute_twosided_in(H, damp, d=d, what=w) for H, w in zip(Hs, labels)]
     dev = Hs[0].device
     n = int(Hs[0].shape[0])
@@ -252,7 +253,7 @@ def precompute_twosided_in_batch(
                 f"falling back to per-item precompute_twosided_in",
                 flush=True,
             )
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
             for H_i, w_i in zip(sub_h, sub_l):
                 results.append(precompute_twosided_in(H_i, damp, d=d, what=w_i))
         else:
@@ -453,7 +454,7 @@ class _Job:
             or self.d != 16
             or self.tr != 16
             or not self._w_row_major
-            or not self.W.is_cuda
+            or not accel.is_gpu_tensor(self.W)
             or self.R > 65535
             or self.C > 65535
         ):
@@ -895,7 +896,7 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
                 T = X.shape[0]
                 use_fused_diff = bool(
                     getattr(q0, "_supports_ldlq_fused", False)
-                    and X.is_cuda
+                    and accel.is_gpu_tensor(X)
                     and any(s < j.steps - 1 and Xj.is_contiguous() for j, Xj in zip(act, Xs))
                 )
                 if use_fused_diff:
@@ -1011,7 +1012,7 @@ def _batch_precompute_ldlq2_multi(
         if pin is None and id(H_sp) not in seen_in:
             seen_in.add(id(H_sp))
             if (
-                H_sp.device.type == "cuda"
+                accel.is_gpu_device(H_sp.device)
                 and H_sp.dim() == 2
                 and H_sp.shape[0] == H_sp.shape[1]
                 and H_sp.shape[0] == W_sp.shape[1]
@@ -1020,7 +1021,7 @@ def _batch_precompute_ldlq2_multi(
                 in_groups.setdefault((H_sp.device, int(H_sp.shape[0]), d_sp), []).append((id(H_sp), H_sp, what_sp))
         if pout is None and Hop_sp is not None and id(Hop_sp) not in seen_out:
             seen_out.add(id(Hop_sp))
-            if Hop_sp.device.type == "cuda":
+            if accel.is_gpu_device(Hop_sp.device):
                 if Hop_sp.dim() == 2 and Hop_sp.shape[0] == Hop_sp.shape[1] == W_sp.shape[0]:
                     out2_groups.setdefault((Hop_sp.device, int(Hop_sp.shape[0])), []).append(
                         (id(Hop_sp), Hop_sp, f"{what_sp}: output factor")
@@ -1065,7 +1066,7 @@ def _batch_precompute_ldlq2_multi(
                         f"falling back to per-item hinv_chol",
                         flush=True,
                     )
-                    torch.cuda.empty_cache()
+                    accel.empty_cache(dev_o)
                     for oid, hop_i, lbl_i in sub:
                         batched_out[oid] = hinv_chol(hop_i, lbl_i, out_dtype=torch.float32)
                 else:
@@ -1101,7 +1102,7 @@ def _batch_precompute_ldlq2_multi(
                         f"falling back to per-item hinv_chol",
                         flush=True,
                     )
-                    torch.cuda.empty_cache()
+                    accel.empty_cache(dev_o)
                     for oid, hop_i, lbl_i in sub:
                         batched_out[oid] = hinv_chol(hop_i, lbl_i, out_dtype=torch.float32)
                 else:
@@ -1112,7 +1113,7 @@ def _batch_precompute_ldlq2_multi(
 
 
 def _can_batch_validation(specs, inputs, outputs):
-    if len(specs) < 2 or not specs[0][0].is_cuda:
+    if len(specs) < 2 or not accel.is_gpu_tensor(specs[0][0]):
         return False
     from fitq.convert.trellis import _TileTrellisQuantizer
     w, _, hop, q = specs[0][:4]
@@ -1173,7 +1174,7 @@ def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = Fal
 
     jobs = []
     pending = [] if _can_batch_validation(specs_list, batched_in, batched_out) else None
-    defer_uoa = bool(specs_list and specs_list[0][0].is_cuda)
+    defer_uoa = bool(specs_list and accel.is_gpu_tensor(specs_list[0][0]))
     try:
         for i in range(len(specs_list)):
             sp = specs_list[i]
@@ -1379,10 +1380,10 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
     use_ms = False
     ms_waves: list[list[dict]] = []
     ms_dev: torch.device | None = None
-    if n_groups_total >= 2 and multistream_pack_enabled() and items and items[0].W.is_cuda:
+    if n_groups_total >= 2 and multistream_pack_enabled() and items and accel.is_gpu_tensor(items[0].W):
         dev0 = items[0].W.device
         if all(it.W.device == dev0 for it in items):
-            sm_cnt = max(1, int(torch.cuda.get_device_properties(dev0).multi_processor_count))
+            sm_cnt = accel.sm_count(dev0)
             max_grid = 4 * sm_cnt
             ms_tasks: list[dict] = []
             for pi, part in enumerate(parts):
@@ -1557,7 +1558,7 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                     d_n = getattr(nit.q, "block_cols", 16)
                     if (
                         d_n == 16
-                        and nit.H.device.type == "cuda"
+                        and accel.is_gpu_device(nit.H.device)
                         and nit.H.dim() == 2
                         and nit.H.shape[0] % d_n == 0
                         and should_use_cpu_cholesky(nit.H.device, int(nit.H.shape[0]), for_async_prefetch=True)
@@ -1576,7 +1577,7 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                 noid = id(nit.Hop)
                 if (
                     noid not in prefetched_oids
-                    and nit.Hop.device.type == "cuda"
+                    and accel.is_gpu_device(nit.Hop.device)
                     and should_use_cpu_cholesky(nit.Hop.device, int(nit.Hop.shape[0]), for_async_prefetch=True)
                 ):
                     if prefetcher is None:
@@ -1652,7 +1653,7 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
         H_next = u0.H
         d_next = getattr(u0.q, "block_cols", 1)
         if (
-            H_next.device.type == "cuda"
+            accel.is_gpu_device(H_next.device)
             and H_next.dim() == 2
             and H_next.shape[0] == H_next.shape[1]
             and H_next.shape[0] % d_next == 0

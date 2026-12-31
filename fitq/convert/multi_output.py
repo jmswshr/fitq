@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from fitq.convert.runtime import accel
 
 from fitq.convert import widthmap as wm
 from fitq.convert.capture import drop_spill
@@ -772,7 +773,7 @@ def assemble_all_outputs(
             deploy=deploy_record(),
             host=platform.node(),
             toolchain=collect_toolchain_metadata(),
-            gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None,
+            gpu=accel.get_device_name(dev) if accel.is_gpu_device(dev) else None,
             seconds_this_job=time.time() - t0,
             write_procs=run_write_procs,
             write_threads=run_write_threads if (run_write_procs is not None and run_write_procs > 1) else None,

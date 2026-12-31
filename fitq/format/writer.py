@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from fitq.convert.runtime import accel
 from fitq.format.header import (
     FILE_EXT,
     FORMAT_VERSION_20,
@@ -371,7 +372,7 @@ def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
 
 def _expert_pack_budget(device):
     budget = 16 << 20
-    if device.type == "cuda":
+    if accel.is_gpu_device(device):
         from fitq.convert.runtime.compat import is_unified_memory_device, mem_get_info
         free, _ = mem_get_info(device)
         budget = min(budget, max(0, free - (512 << 20)) // 16)
@@ -385,7 +386,7 @@ def expert_record(states, choice, common, names, *, device_pack=None, strip=4096
     from fitq.format.tables import _pack_rows_torch
 
     if device_pack is None:
-        device_pack = states.is_cuda
+        device_pack = accel.is_gpu_tensor(states)
     if names is not None and device_pack:
         n, k = common["shape"]
         nr, nc, ns = n // TILE, k // TILE, 256 // choice.V

@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from fitq import __version__ as fitq_version
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import set_ieee_fp32
 from fitq.format.codes import canonical_value
 from fitq.format.hadamard import (
@@ -216,7 +217,7 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
         from fitq.convert.protect import check_recon_guard
         from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
         if rots is None:
-            dev = "cuda" if torch.cuda.is_available() else "cpu"
+            dev = accel.gpu_device_type()
             rots = Rotations(0, dev, DEFAULT_ROT_IN_MAX_20, None)
         choice = CodeChoice(code_name, eff or None, None, "auto", snapshot="2.0", starts=starts)
         key = f"VISION.in.{name.removesuffix('.weight')}"
@@ -228,7 +229,7 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
             q = choice.quantizer(name, fp32_scales=True)
             q.fit(Wr, None)
             q.fit_group(Wr, 0)
-            if Wr.is_cuda:
+            if accel.is_gpu_tensor(Wr):
                 Qr = q.quantize(Wr, 0)
                 st = q.last_states
             else:

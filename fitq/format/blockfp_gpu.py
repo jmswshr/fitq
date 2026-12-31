@@ -29,6 +29,7 @@ import warnings
 import numpy as np
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.format import blockfp
 from fitq.format.blockfp import BlockFPError
 
@@ -70,8 +71,8 @@ def _canonical_kind(kind: str) -> str:
 
 def _resolve_device(device) -> torch.device:
     dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
+    if accel.is_gpu_device(dev) and dev.index is None:
+        dev = torch.device(dev.type, accel.current_device(dev))
     return dev
 
 
@@ -100,7 +101,7 @@ def get_luts(device) -> dict[str, torch.Tensor]:
 
 
 def _as_u8_tensor(arr, dev: torch.device) -> torch.Tensor:
-    non_blocking = dev.type == "cuda"
+    non_blocking = accel.is_gpu_device(dev)
     if isinstance(arr, torch.Tensor):
         t = arr.contiguous().view(torch.uint8)
         return t.to(device=dev, non_blocking=non_blocking)
@@ -109,7 +110,7 @@ def _as_u8_tensor(arr, dev: torch.device) -> torch.Tensor:
 
 
 def _as_scale_f32_tensor(arr, scale_dtype: str, dev: torch.device) -> torch.Tensor:
-    non_blocking = dev.type == "cuda"
+    non_blocking = accel.is_gpu_device(dev)
     if isinstance(arr, torch.Tensor):
         t = arr.contiguous()
         if scale_dtype == "BF16" and t.dtype == torch.uint16:
@@ -286,7 +287,7 @@ def dequant_nvfp4(
     else:
         with np.errstate(over="ignore"):
             ts_arr = np.asarray(tensor_scale, dtype=np.float32).reshape(-1)
-        ts_t = torch.from_numpy(np.ascontiguousarray(ts_arr)).to(device=dev, dtype=torch.float32, non_blocking=(dev.type == "cuda"))
+        ts_t = torch.from_numpy(np.ascontiguousarray(ts_arr)).to(device=dev, dtype=torch.float32, non_blocking=accel.is_gpu_device(dev))
     if ts_t.numel() == 0 or not bool(torch.isfinite(ts_t).all()) or bool((ts_t < 0).any()):
         raise BlockFPError(f"nvfp4 tensor_scale must be finite fp32 >= 0 (got {tensor_scale!r})")
     if ts_t.numel() == 1:
@@ -990,6 +991,6 @@ def materialize_tensor(
             row_chunk=row_chunk,
         )
     dst_dev = _resolve_device(device)
-    if val.device.type == "cpu" and dst_dev.type == "cuda" and dtype.itemsize < val.dtype.itemsize:
+    if val.device.type == "cpu" and accel.is_gpu_device(dst_dev) and dtype.itemsize < val.dtype.itemsize:
         return val.to(dtype).to(dst_dev)
     return val.to(device=dst_dev, dtype=dtype)

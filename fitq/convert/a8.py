@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import weakref
 
 from fitq._lazy import lazy_torch, lazy_torch_functional, lazy_torch_nn
+from fitq.convert.runtime import accel
 
 if TYPE_CHECKING:
     import torch
@@ -218,7 +219,7 @@ def a8_matmul_hilo(
         return acc
 
     if b_eff is not None:
-        if a.is_cuda and w_hi.dtype == torch.bfloat16:
+        if accel.is_gpu_tensor(a) and w_hi.dtype == torch.bfloat16:
             y2 = _split_mm(*_split_activation(a, scale), w_hi, w_lo)
             return y2.reshape(*a.shape[:-1], w_hi.shape[0])
         a_sc = rescale_a8_activation(a, scale)
@@ -227,12 +228,12 @@ def a8_matmul_hilo(
         return F.linear(a_sc, w_hi.float())
 
     if w_lo is not None:
-        if a.is_cuda and w_hi.dtype == torch.bfloat16:
+        if accel.is_gpu_tensor(a) and w_hi.dtype == torch.bfloat16:
             a2 = a.reshape(-1, k_dim).to(torch.bfloat16)
             y2 = mm_f32(a2, w_hi.T) + mm_f32(a2, w_lo.T)
             return y2.reshape(*a.shape[:-1], w_hi.shape[0]) * scale
         return (F.linear(a, w_hi.float()) + F.linear(a, w_lo.float())) * scale
-    if a.is_cuda and w_hi.dtype == torch.bfloat16:
+    if accel.is_gpu_tensor(a) and w_hi.dtype == torch.bfloat16:
         a2 = a.reshape(-1, k_dim).to(torch.bfloat16)
         y2 = mm_f32(a2, w_hi.T)
         return y2.reshape(*a.shape[:-1], w_hi.shape[0]) * scale
@@ -306,7 +307,7 @@ def bind_a8_experts(
         if shared_u_gu is None:
             return None, None
         a, scale = quantize_activation_a8(h, shared_u_gu, block_size=block_size)
-        if (h.is_cuda and routes > 1 and block_size is not None and not torch.is_grad_enabled()
+        if (accel.is_gpu_tensor(h) and routes > 1 and block_size is not None and not torch.is_grad_enabled()
                 and self.gate_up_proj.dtype == torch.bfloat16):
             # Both planes are pointwise. Gather them in the original route order.
             return _split_activation(a, scale)
@@ -664,7 +665,7 @@ def attach_layer_a8_hooks(
     elif getattr(arch, "dev", None) is not None:
         exec_dev = torch.device(arch.dev)
     else:
-        exec_dev = next((p.device for p in layer_mod.parameters() if p.device.type == "cuda"), None)
+        exec_dev = next((p.device for p in layer_mod.parameters() if accel.is_gpu_device(p.device)), None)
         if exec_dev is None:
             exec_dev = next((p.device for p in layer_mod.parameters()), torch.device("cpu"))
 

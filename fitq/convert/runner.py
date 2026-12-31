@@ -24,6 +24,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable
 
 from fitq._lazy import lazy_torch, lazy_torch_functional, lazy_torch_nn
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 if TYPE_CHECKING:
@@ -365,8 +366,8 @@ def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | No
 
 
 def free_vram_bytes(dev: torch.device | None) -> int:
-    """Return free CUDA VRAM in bytes on ``dev`` (0 on CPU or unavailable CUDA)."""
-    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+    """Return free GPU VRAM in bytes on ``dev`` (0 on CPU or unavailable accelerator)."""
+    if dev is None or not accel.is_gpu_device(dev) or not accel.is_gpu_available():
         return 0
     try:
         free_b, _ = _cap_mem_get_info(dev)
@@ -377,7 +378,7 @@ def free_vram_bytes(dev: torch.device | None) -> int:
 
 def looped_vram_reserve_gib(dev: torch.device) -> float:
     """Conservative VRAM reserve (GiB) for looped-model prefetch caching so FP32 attention softmax cannot OOM."""
-    if dev.type != "cuda" or not torch.cuda.is_available():
+    if not accel.is_gpu_device(dev) or not accel.is_gpu_available():
         return 18.0
     try:
         _free_vram, total_vram = _cap_mem_get_info(dev)
@@ -390,8 +391,8 @@ def looped_vram_reserve_gib(dev: torch.device) -> float:
 
 
 def proportional_vram_reserve_gib(dev: torch.device | None, max_gib: float = 8.0, frac: float = 0.15) -> float:
-    """Proportional CUDA VRAM reserve (GiB), capped at ``max_gib`` (scales down on 12-24 GiB GPUs, stays capped on 64-80 GiB)."""
-    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+    """Proportional GPU VRAM reserve (GiB), capped at ``max_gib`` (scales down on 12-24 GiB GPUs, stays capped on 64-80 GiB)."""
+    if dev is None or not accel.is_gpu_device(dev) or not accel.is_gpu_available():
         return float(max_gib)
     try:
         _free_vram, total_vram = _cap_mem_get_info(dev)
@@ -404,12 +405,12 @@ def proportional_vram_reserve_gib(dev: torch.device | None, max_gib: float = 8.0
 
 
 def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
-    """Available CUDA VRAM above headroom reserve (0 on CPU or unavailable CUDA)."""
-    if dev.type != "cuda" or not torch.cuda.is_available():
+    """Available GPU VRAM above headroom reserve (0 on CPU or unavailable accelerator)."""
+    if not accel.is_gpu_device(dev) or not accel.is_gpu_available():
         return 0
     try:
         free_vram, total_vram = _cap_mem_get_info(dev)
-        cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        cached_free = max(0, int(accel.memory_reserved(dev)) - int(accel.memory_allocated(dev)))
     except Exception:
         return 0
     eff_reserve = max(reserve_gib, 10.0) if int(total_vram) >= (32 << 30) else reserve_gib
@@ -420,7 +421,13 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
 def maths_device(device: str) -> str:
     """``--device`` of a conversion stage: ``mps`` keeps the maths on the CPU, because MPS has no float64.
     Only the trellis encoder runs on the Metal GPU (``fitq.convert.enc.pmvit``)."""
-    if device.split(":")[0].lower() != "mps":
+    dev_l = str(device).strip().lower()
+    if dev_l in ("auto", ""):
+        kind = accel.gpu_device_type()
+        return kind if kind == "cpu" else f"{kind}:0"
+    if dev_l.split(":")[0] == "cuda" and accel.gpu_device_type() == "xpu":
+        return "xpu" + (dev_l[len("cuda"):] or ":0")
+    if dev_l.split(":")[0] != "mps":
         return device
     from fitq.convert.enc.pmvit import _use_metal_backend
     if not _use_metal_backend():
@@ -456,11 +463,11 @@ def wide_fp64_to_host(
     if dev is None or int(width) < int(min_width):
         return False
     dev_obj = torch.device(dev)
-    if dev_obj.type != "cuda" or not torch.cuda.is_available():
+    if not accel.is_gpu_device(dev_obj) or not accel.is_gpu_available():
         return False
     try:
         free_b, total_b = _cap_mem_get_info(dev_obj)
-        cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+        cached_free = max(0, int(accel.memory_reserved(dev_obj)) - int(accel.memory_allocated(dev_obj)))
     except Exception:
         return False
     if int(total_b) <= 0:
@@ -484,7 +491,7 @@ def same_device(a: torch.device, b: torch.device) -> bool:
 
 def release_pinned_host_cache() -> None:
     """Release freed pinned host buffers from PyTorch CachingHostAllocator back to the OS."""
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
+    if accel.gpu_device_type() == "cuda" and accel.is_initialized():
         fn = getattr(getattr(torch, "_C", None), "_host_emptyCache", None)
         if fn is not None:
             try:
@@ -504,17 +511,17 @@ def free_cuda_mem(
     unified-memory devices where cached GPU blocks directly compete with host allocations)."""
     if collect_gc:
         gc.collect()
-    if dev is None or dev.type == "cuda":
+    if dev is None or accel.is_gpu_device(dev):
         release_pinned_host_cache()
     if min_free_gib is not None:
-        if dev is None or dev.type != "cuda":
+        if dev is None or not accel.is_gpu_device(dev):
             return
         from fitq.convert.runtime.compat import is_unified_memory_device
 
         if not is_unified_memory_device(dev) and free_vram_bytes(dev) >= int(min_free_gib * (1 << 30)):
             return
-    if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
-        torch.cuda.empty_cache()
+    if accel.is_gpu_available() and (dev is None or accel.is_gpu_device(dev)):
+        accel.empty_cache(dev)
 
 
 def loop_cache_budget_bytes(
@@ -579,7 +586,7 @@ class LayerPrefetcher:
     ):
         self.arch, self.enabled = arch, hasattr(arch, "read_layer")
         self._dev = dev
-        self._dev_is_cuda = dev is not None and dev.type == "cuda"
+        self._dev_is_cuda = dev is not None and accel.is_gpu_device(dev)
         self._raw_cap = max(0, int(raw_cache_cap_bytes))
         self._vram_reserve_gib = float(vram_reserve_gib)
         self._priority = set(priority_layers or ())
@@ -610,7 +617,7 @@ class LayerPrefetcher:
             want_bfp = (
                 True
                 if async_blockfp is True
-                else (arch_has_blockfp(arch) and (allow_mock or (bfp_dev is not None and bfp_dev.type == "cuda")))
+                else (arch_has_blockfp(arch) and (allow_mock or (bfp_dev is not None and accel.is_gpu_device(bfp_dev))))
             )
             if want_bfp:
                 self._bfp_prefetch = AsyncBlockFPPrefetcher(
@@ -642,8 +649,8 @@ class LayerPrefetcher:
             try:
                 self._vram_cache[l] = {k: (v.to(self._dev) if isinstance(v, torch.Tensor) else v) for k, v in raw.items()}
                 return
-            except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
+            except accel.OOM_ERRORS:
+                accel.empty_cache(self._dev)
         if nb > self._raw_cap:
             return
         if is_prio and self._raw_bytes + nb > self._raw_cap:

@@ -22,6 +22,7 @@ from fitq.format.header import (
     words_per_stream,
 )
 from fitq.format.records import PackedTensor
+from fitq.convert.runtime import accel
 
 
 def _stage_cpu_tensor(
@@ -34,12 +35,12 @@ def _stage_cpu_tensor(
         return None
     import torch
 
-    if not t.is_cuda:
+    if not accel.is_gpu_tensor(t):
         return t
     src = t.detach().contiguous()
     dst = torch.empty(src.shape, dtype=src.dtype, pin_memory=pin_memory)
     if copy_stream is not None:
-        with torch.cuda.stream(copy_stream):
+        with accel.stream(copy_stream):
             dst.copy_(src, non_blocking=True)
         src.record_stream(copy_stream)
     else:
@@ -243,13 +244,13 @@ def expert_record_batch_async(
 
     first_states = items[0][0]
     dev = first_states.device
-    is_cuda = (dev.type == "cuda")
+    is_cuda = accel.is_gpu_device(dev)
     use_pin = bool(pin_memory and is_cuda)
     if device_pack is None:
         device_pack = is_cuda
 
     xfer_stream = copy_stream if (is_cuda and copy_stream is not None) else None
-    cur_stream = torch.cuda.current_stream(dev) if is_cuda else None
+    cur_stream = accel.current_stream(dev) if is_cuda else None
     if xfer_stream is not None and cur_stream is not None:
         xfer_stream.wait_stream(cur_stream)
 
@@ -266,7 +267,7 @@ def expert_record_batch_async(
             est_b += int(st_host.numel()) * int(st_host.element_size())
         events: list[Any] = []
         if is_cuda:
-            ev = torch.cuda.Event()
+            ev = accel.Event()
             ev.record(xfer_stream if xfer_stream is not None else cur_stream)
             events.append(ev)
         return PendingExpertBatch(names=names, fallback_plans=fb_plans, events=events, est_bytes=est_b)
@@ -336,14 +337,14 @@ def expert_record_batch_async(
             if xfer_stream is not None:
                 assert cur_stream is not None
                 xfer_stream.wait_stream(cur_stream)
-                with torch.cuda.stream(xfer_stream):
+                with accel.stream(xfer_stream):
                     host_flat.copy_(dev_flat, non_blocking=True)
                 dev_flat.record_stream(xfer_stream)
-                ev = torch.cuda.Event()
+                ev = accel.Event()
                 ev.record(xfer_stream)
             else:
                 host_flat.copy_(dev_flat, non_blocking=True)
-                ev = torch.cuda.Event()
+                ev = accel.Event()
                 ev.record(cur_stream)
             events.append(ev)
         else:
@@ -372,7 +373,7 @@ def expert_record_batch_async(
     _flush_ops()
 
     if is_cuda and not events:
-        ev = torch.cuda.Event()
+        ev = accel.Event()
         ev.record(xfer_stream if xfer_stream is not None else cur_stream)
         events.append(ev)
 

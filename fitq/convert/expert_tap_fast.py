@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Sequence
 
 import torch
+from fitq.convert.runtime import accel
 import torch.nn.functional as F
 
 from fitq.convert import expert_fired
@@ -86,7 +87,7 @@ def _segmented_sum_f64(
     E = int(counts_t.numel())
     if w_all.numel() == 0 or E == 0:
         return torch.zeros(E, dtype=torch.float64, device=w_all.device)
-    if w_all.is_cuda:
+    if accel.is_gpu_tensor(w_all):
         from fitq.convert.runtime.compat import triton_cuda_arch_ok
         if _TRITON_OK and triton_cuda_arch_ok(w_all.device):
             w_c = w_all.contiguous()
@@ -94,7 +95,7 @@ def _segmented_sum_f64(
             starts = (ends - counts_t).contiguous()
             cnt_c = counts_t.contiguous()
             out = torch.empty(E, dtype=torch.float64, device=w_all.device)
-            with torch.cuda.device(w_all.device):
+            with accel.device_ctx(w_all.device):
                 _segmented_sum_f64_kernel[(E,)](w_c, starts, cnt_c, out, BLOCK=256)
             if mask_t is not None:
                 out = torch.where(mask_t, out, torch.zeros_like(out))
@@ -134,7 +135,7 @@ def _cuda_avail_vram_bytes(device: torch.device) -> int:
 
     try:
         free_b, _total_b = _cap_mem_get_info(device)
-        cached_free = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
+        cached_free = max(0, int(accel.memory_reserved(device)) - int(accel.memory_allocated(device)))
         return int(free_b) + cached_free
     except Exception:
         return 1 << 60
@@ -146,9 +147,9 @@ def _gram_add_fp64_(dst: torch.Tensor, X: torch.Tensor) -> None:
         return
     m = syrk_mode()
     if (
-        X.is_cuda
+        accel.is_gpu_tensor(X)
         and X.dtype == torch.float32
-        and dst.is_cuda
+        and accel.is_gpu_tensor(dst)
         and dst.dtype == torch.float64
         and _use_triton_for(X, m)
         and X.shape[0] >= 2048
@@ -192,7 +193,7 @@ class BufferedGramAccum:
     def _need_emergency_evict(self, dev: torch.device, add_b: int) -> bool:
         if self.max_buf_bytes is not None:
             return (self._total_bytes + add_b) > self.max_buf_bytes
-        if dev.type != "cuda":
+        if not accel.is_gpu_device(dev):
             return False
         if (self._total_bytes + add_b) < self._next_vram_check:
             return False
@@ -207,7 +208,7 @@ class BufferedGramAccum:
         c = int(X.shape[0])
         if c == 0:
             return
-        if c >= self.flush_rows or not X.is_cuda:
+        if c >= self.flush_rows or not accel.is_gpu_tensor(X):
             if self._rows[j] > 0:
                 self.flush_one(j, dst_all[j])
             _gram_add_fp64_(dst_all[j], X)
@@ -348,7 +349,7 @@ _ETAP_SHM_LOC_NAME = "etap_gram.shm.loc"
 
 def _triu_indices_cached(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     dev = torch.device(device)
-    dev_idx = dev.index if dev.index is not None else (torch.cuda.current_device() if dev.type == "cuda" else -1)
+    dev_idx = dev.index if dev.index is not None else (accel.current_device(dev) if accel.is_gpu_device(dev) else -1)
     key = (int(n), dev.type, int(dev_idx))
     got = _TRIU_IDX_CACHE.get(key)
     if got is None:
@@ -384,7 +385,7 @@ def unpack_sym_triu(
         raise ValueError(f"unpack_sym_triu: expected trailing dim {expected} for n={n}, got {tuple(triu.shape)}")
     dst_dev = torch.device(device) if device is not None else triu.device
     dst_dtype = dtype if dtype is not None else triu.dtype
-    src = triu.to(device=dst_dev, dtype=dst_dtype, non_blocking=(dst_dev.type == "cuda"))
+    src = triu.to(device=dst_dev, dtype=dst_dtype, non_blocking=accel.is_gpu_device(dst_dev))
     out = torch.empty((*src.shape[:-1], n, n), dtype=dst_dtype, device=dst_dev)
     r, c = _triu_indices_cached(n, dst_dev)
     out[..., r, c] = src
@@ -636,7 +637,7 @@ def should_enable_online_etap(
 
         if is_current_slice_looped() or spill is None or _is_record_to_cli():
             return False
-    if not hasattr(ex, "gate_up_proj") or not ex.gate_up_proj.is_cuda:
+    if not hasattr(ex, "gate_up_proj") or not accel.is_gpu_tensor(ex.gate_up_proj):
         return False
     if getattr(ex, "_offload_experts", False):
         return False
@@ -704,10 +705,10 @@ class OnlineExpertTap:
         self._n_cpu: list[int] = [0] * E
         self.N = 0
         self.Wsum: float | None = None
-        self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
-        self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
-        self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
-        self._ad_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
+        self._can_batch_dn = bool(accel.is_gpu_device(dev) and can_batch_down_input(ex))
+        self._r_buf = BufferedGramAccum(E, D) if (accel.is_gpu_device(dev) and E > 0 and D >= 512) else None
+        self._rd_buf = BufferedGramAccum(E, I) if (accel.is_gpu_device(dev) and E > 0 and I >= 256) else None
+        self._ad_buf = BufferedGramAccum(E, I) if (accel.is_gpu_device(dev) and E > 0 and I >= 256) else None
         self.fired = expert_fired.FiredAccum(E, I, D)   # which neurons were non-zero on a token of their expert
 
     def _accum_ad_all(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
@@ -726,7 +727,7 @@ class OnlineExpertTap:
             self._can_batch_dn
             and E >= 2
             and sp is None
-            and hs_use.is_cuda
+            and accel.is_gpu_tensor(hs_use)
             and hs_use.dtype in (torch.bfloat16, torch.float16)
             and n_tok >= 2048
         ):
@@ -794,7 +795,7 @@ class OnlineExpertTap:
             self._can_batch_dn
             and E_act >= 2
             and sp is None
-            and hs_use.is_cuda
+            and accel.is_gpu_tensor(hs_use)
             and hs_use.dtype in (torch.bfloat16, torch.float16)
             and n_tok >= 2048
         ):
@@ -1068,11 +1069,11 @@ class OnlineExpertTap:
                                 hr_e = hr_sl[loc:loc1]
                                 if r_buf is not None:
                                     # Detach buffered slice from whole-slab storage so BufferedGramAccum never pins slabs.
-                                    r_buf.add(e, xr_e.clone() if (c_eff < r_buf.flush_rows and xr_e.is_cuda) else xr_e, self.R)
+                                    r_buf.add(e, xr_e.clone() if (c_eff < r_buf.flush_rows and accel.is_gpu_tensor(xr_e)) else xr_e, self.R)
                                 else:
                                     _gram_add_fp64_(self.R[e], xr_e)
                                 if rd_buf is not None:
-                                    rd_buf.add(e, hr_e.clone() if (c_eff < rd_buf.flush_rows and hr_e.is_cuda) else hr_e, self.Rd)
+                                    rd_buf.add(e, hr_e.clone() if (c_eff < rd_buf.flush_rows and accel.is_gpu_tensor(hr_e)) else hr_e, self.Rd)
                                 else:
                                     _gram_add_fp64_(self.Rd[e], hr_e)
                             loc = loc1
@@ -1271,7 +1272,7 @@ class OnlineExpertTap:
         # 64 MiB chunks let GPU pack + PCIe D2H overlap cleanly with CPU copy into /dev/shm.
         chunk_d = max(1, min(self.E, (64 << 20) // max(1, nd * es)))
         chunk_i = max(1, min(self.E, (64 << 20) // max(1, ni * es)))
-        use_pin = bool(self.dev.type == "cuda" and not getattr(torch.version, "hip", None))
+        use_pin = bool(accel.is_gpu_device(self.dev) and not getattr(torch.version, "hip", None))
         pin_elems = max(nd, chunk_d * nd, chunk_i * ni)
         if not use_pin:
             def _write_sync(dst_t: torch.Tensor, gpu_src: torch.Tensor, div=None) -> None:
@@ -1297,7 +1298,7 @@ class OnlineExpertTap:
             torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
             torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
         ]
-        evts = [torch.cuda.Event(), torch.cuda.Event()]
+        evts = [accel.Event(), accel.Event()]
         pending: tuple[int, torch.Tensor, torch.Tensor] | None = None
         slot = 0
 
@@ -1370,7 +1371,7 @@ class OnlineExpertTap:
         es = 4 if dst_dtype == torch.float32 else 8
         chunk_d = max(1, (64 << 20) // max(1, nd * es))
         chunk_i = max(1, (64 << 20) // max(1, ni * es))
-        use_pin = bool(self.dev.type == "cuda" and not getattr(torch.version, "hip", None))
+        use_pin = bool(accel.is_gpu_device(self.dev) and not getattr(torch.version, "hip", None))
 
         def _write_sync(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
             pk_c = pack_sym_triu(gpu_src, dtype=dst_dtype).cpu()
@@ -1405,7 +1406,7 @@ class OnlineExpertTap:
             torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
             torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
         ]
-        evts = [torch.cuda.Event(), torch.cuda.Event()]
+        evts = [accel.Event(), accel.Event()]
         pending: tuple[int, torch.Tensor, torch.Tensor] | None = None
         slot = 0
 
@@ -1556,7 +1557,7 @@ class OnlineExpertTap:
         # so 1-GPU round_experts unpacks GPU->GPU in ~3 ms with zero PCIe roundtrip.
         flat_gpu = None
         flat_cpu = None
-        if self.dev.type == "cuda" and _cuda_avail_vram_bytes(self.dev) >= tot_elems * 4 + (18 << 30):
+        if accel.is_gpu_device(self.dev) and _cuda_avail_vram_bytes(self.dev) >= tot_elems * 4 + (18 << 30):
             flat_gpu = self._pack_to_flat_gpu(denom, ad_scale_div=ad_scale_div)
         else:
             flat_cpu = torch.empty(tot_elems, dtype=torch.float32)
@@ -1753,7 +1754,7 @@ class PrecomputedExpertGrams:
                 self.spill_dir or cp.parent, f"{cp.stem}.etap_gram.bin", tot_elems, dt, tag
             )
             src_flat = self._flat_gpu if self._flat_gpu is not None else self._flat_cpu
-            if src_flat is not None and src_flat.is_cuda:
+            if src_flat is not None and accel.is_gpu_tensor(src_flat):
                 chunk = 32 * 1024 * 1024
                 use_pin = not getattr(torch.version, "hip", None)
                 stage = torch.empty(min(tot_elems, chunk), dtype=dt, pin_memory=use_pin)

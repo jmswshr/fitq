@@ -41,6 +41,7 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint as ckpt_utils
 
+from fitq.convert.runtime import accel
 from fitq.budget import automap
 from fitq.cli_ux import DEFAULT_FORMAT
 from fitq.convert.runtime.subprocess_orch import gpu_env as _gpu_env, subprocess_env as _subprocess_env
@@ -814,8 +815,8 @@ def estimate_planned_heal_q_bytes(
 
 
 def _sync_device(dev: torch.device) -> None:
-    if dev.type == "cuda":
-        torch.cuda.synchronize(dev)
+    if accel.is_gpu_device(dev):
+        accel.synchronize(dev)
     elif dev.type == "mps" and hasattr(torch, "mps"):
         torch.mps.synchronize()
 
@@ -1125,8 +1126,8 @@ def _benchmark_heal_stage(
             if arch is not None:
                 del arch
             gc.collect()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            if accel.is_gpu_device(dev):
+                accel.empty_cache(dev)
 
     measured_probe_s = time.perf_counter() - t_probe0
     teacher_rows = heal_cfg.train_rows + heal_cfg.val_rows + (heal_cfg.guard_rows if has_personal else 0)
@@ -1369,7 +1370,7 @@ def run_time_probe(
         gpus = list(q_plan.get("gpus") or [])
         n_gpus = max(1, len(gpus))
         probe_gpu = gpus[0] if gpus else None
-        probe_device = "cuda:0" if probe_gpu is not None else str(q_plan.get("device") or "cpu")
+        probe_device = f"{accel.gpu_device_type()}:0" if probe_gpu is not None else str(q_plan.get("device") or "cpu")
         base_sub_env: dict[str, str] = {}
         if probe_gpu is not None:
             base_sub_env.update(_gpu_env(probe_gpu))
@@ -1445,7 +1446,7 @@ def run_time_probe(
         model_weight_gb = _model_safetensors_gb(model_path)
         hidden_size = int(info.get("hidden_size") or 4096)
         host_ram_avail_gib = probe_info.get("host_ram_avail_gib")
-        is_cuda_probe = probe_device.startswith("cuda")
+        is_cuda_probe = accel.is_gpu_device(probe_device)
         host_table_gb = float(plan_summary.get("host_table_gb") or q_plan["sizing"].get("host_table_gb") or 0.0)
         n_experts_info = int(info.get("n_experts") or 0)
         top_k_info = int(info.get("top_k") or 1)

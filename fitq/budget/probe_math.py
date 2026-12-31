@@ -7,6 +7,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 if TYPE_CHECKING:
@@ -196,10 +197,10 @@ def _resolve_standin_expert_batch(N: int, K: int, expert_batch: int, dev: torch.
     env_limit = _parse_standin_expert_batch_env()
     if env_limit is not None:
         step = min(step, env_limit)
-    if dev.type == "cuda" and torch.cuda.is_available():
+    if accel.is_gpu_device(dev) and accel.is_gpu_available():
         try:
             free_b, total_b = _cap_mem_get_info(dev)
-            cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+            cached_free = max(0, int(accel.memory_reserved(dev)) - int(accel.memory_allocated(dev)))
         except Exception:
             free_b, total_b, cached_free = 0, 0, 0
         avail_b = int(free_b) + cached_free
@@ -221,8 +222,9 @@ class _ExpertTransfers:
         self.slots = []
         self.pending = {}
         self.native = False
-        if (source.device.type != "cpu" or dev.type != "cuda" or source.dtype != torch.bfloat16
-                or not source.is_contiguous() or torch.version.hip or torch.cuda.get_device_capability(dev)[0] < 8):
+        if (source.device.type != "cpu" or not accel.is_gpu_device(dev) or source.dtype != torch.bfloat16
+                or not source.is_contiguous()
+                or (dev.type == "cuda" and (torch.version.hip or torch.cuda.get_device_capability(dev)[0] < 8))):
             return
         tile = source[:step]
         size = tile.numel() * tile.element_size()
@@ -234,7 +236,7 @@ class _ExpertTransfers:
         if not single or len(source) <= step or size > (128 << 20) or is_unified_memory_device(dev):
             return
         from fitq.convert.runner import available_host_ram_bytes
-        if (available_host_ram_bytes(fallback=0) or 0) < (2 << 30) + 4 * size * torch.cuda.device_count():
+        if (available_host_ram_bytes(fallback=0) or 0) < (2 << 30) + 4 * size * accel.device_count():
             return
         if os.name != "posix":
             return
@@ -248,8 +250,8 @@ class _ExpertTransfers:
         except torch.OutOfMemoryError:
             self.slots = []
             return
-        self.upload = torch.cuda.Stream(device=dev)
-        self.download = torch.cuda.Stream(device=dev)
+        self.upload = accel.Stream(device=dev)
+        self.download = accel.Stream(device=dev)
 
     def drain(self, slot):
         if slot in self.pending:
@@ -263,8 +265,8 @@ class _ExpertTransfers:
         if self.slots:
             self.drain(slot)
             src = self.slots[slot][0][:len(src)].copy_(src)
-            compute = torch.cuda.current_stream(self.dev)
-            with torch.cuda.stream(self.upload):
+            compute = accel.current_stream(self.dev)
+            with accel.stream(self.upload):
                 native = src.to(self.dev, non_blocking=True)
             compute.wait_stream(self.upload)
             native.record_stream(compute)
@@ -273,8 +275,8 @@ class _ExpertTransfers:
 
     def store(self, slot, dst, q):
         if self.slots:
-            self.download.wait_stream(torch.cuda.current_stream(self.dev))
-            with torch.cuda.stream(self.download):
+            self.download.wait_stream(accel.current_stream(self.dev))
+            with accel.stream(self.download):
                 self.slots[slot][1][:len(dst)].copy_(q, non_blocking=True)
                 q.record_stream(self.download)
                 self.pending[slot] = (self.download.record_event(), dst)
@@ -310,7 +312,7 @@ def _rotated_standin_3d_multi(
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
     orig_dtype = W3.dtype
     out_dev = W3.device if out_dev is None else torch.device(out_dev)
-    dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else W3.device
+    dev = compute_dev if (compute_dev is not None and accel.is_gpu_device(compute_dev)) else W3.device
     # Validate env override up front before any allocations so invalid values fail loudly immediately.
     _parse_standin_expert_batch_env()
     use_rot_in, use_rot_out = (K >= 16 and K % 16 == 0), (bool(rot_out) and N >= 16 and N % 16 == 0)
@@ -320,14 +322,14 @@ def _rotated_standin_3d_multi(
     H_out = hadamard_matrix(b_out, dev, torch.float32) if use_rot_out else None
     M = len(specs)
     out_storage_dev = out_dev
-    if out_dev.type == "cuda":
+    if accel.is_gpu_device(out_dev):
         need_b = M * int(W3.numel()) * int(W3.element_size())
         try:
             free_b, total_b = _cap_mem_get_info(out_dev)
             flush_res_b = min(6 << 30, int(total_b * 0.12)) if total_b > 0 else (6 << 30)
             fallback_res_b = min(4 << 30, int(total_b * 0.08)) if total_b > 0 else (4 << 30)
             if free_b < need_b + flush_res_b:
-                torch.cuda.empty_cache()
+                accel.empty_cache(out_dev)
                 free_b, _ = _cap_mem_get_info(out_dev)
             if free_b < need_b + fallback_res_b:
                 out_storage_dev = torch.device("cpu")
@@ -336,7 +338,7 @@ def _rotated_standin_3d_multi(
     need_std = any(cs is not None for _qm, cs in specs)
     if inplace and M != 1:
         raise ValueError("_rotated_standin_3d_multi: inplace needs exactly one spec")
-    write_inplace = bool(inplace is True or (inplace == "auto" and out_dev.type == "cuda" and out_storage_dev.type == "cpu"))
+    write_inplace = bool(inplace is True or (inplace == "auto" and accel.is_gpu_device(out_dev) and out_storage_dev.type == "cpu"))
     if destination is not None:
         if (inplace or M != 1 or destination.device.type != "cpu" or out_dev.type != "cpu"
                 or destination.shape != W3.shape or destination.dtype != orig_dtype
@@ -362,7 +364,7 @@ def _rotated_standin_3d_multi(
     if weights_only:
         transfers = _ExpertTransfers(W3, dev, step, M == 1)
         finite = torch.ones((), device=dev, dtype=torch.bool)
-        if bulk and dev.type == "cuda":
+        if bulk and accel.is_gpu_device(dev):
             bulk = _cap_mem_get_info(dev)[0] > (1 << 30) + 36 * min(E, step) * N * K
     signs_in = _rht_signs_batched(E, K, seed, 31, dev) if bulk and use_rot_in else None
     signs_out = _rht_signs_batched(E, N, seed + 1, 31, dev) if bulk and use_rot_out else None

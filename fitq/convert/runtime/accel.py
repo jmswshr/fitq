@@ -12,12 +12,22 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fitq._lazy import lazy_torch
-
 if TYPE_CHECKING:
     import torch
 else:
-    torch: Any = lazy_torch()
+    class _TorchProxy:
+        """Resolve ``torch`` from ``sys.modules`` on every access (no stale fake-module cache)."""
+
+        def __getattr__(self, name: str) -> Any:
+            import importlib
+            import sys
+
+            mod = sys.modules.get("torch")
+            if mod is None:
+                mod = importlib.import_module("torch")
+            return getattr(mod, name)
+
+    torch: Any = _TorchProxy()
 
 _XPU_LIBS = ("libtorch_xpu.so", "libc10_xpu.so", "torch_xpu.dll", "c10_xpu.dll")
 
@@ -207,6 +217,16 @@ def get_device_name(dev: Any = None) -> str:
     return mod.get_device_name(dev)
 
 
+def sm_count(dev: Any = None) -> int:
+    """Stream-sizing parallelism count: CUDA SM count, or XPU compute-unit / EU count."""
+    props = get_device_properties(dev)
+    for name in ("multi_processor_count", "max_compute_units", "gpu_eu_count"):
+        v = getattr(props, name, None)
+        if v:
+            return max(1, int(v))
+    return 1
+
+
 def memory_allocated(dev: Any = None) -> int:
     mod = gpu_mod(dev)
     return int(mod.memory_allocated() if dev is None else mod.memory_allocated(dev))
@@ -248,7 +268,13 @@ def get_per_process_memory_fraction(dev: Any = None) -> float:
 
 
 def Stream(device: Any = None, priority: int = 0, **kwargs: Any) -> Any:
-    return gpu_mod(device).Stream(device=device, priority=priority, **kwargs)
+    mod = gpu_mod(device)
+    try:
+        return mod.Stream(device=device, priority=priority, **kwargs)
+    except TypeError:
+        if priority:
+            return mod.Stream(device, priority, **kwargs)
+        return mod.Stream(device, **kwargs)
 
 
 def stream(s: Any) -> Any:
@@ -264,7 +290,11 @@ def current_stream(device: Any = None) -> Any:
 
 
 def Event(enable_timing: bool = False, **kwargs: Any) -> Any:
-    return gpu_mod().Event(enable_timing=enable_timing, **kwargs)
+    mod = gpu_mod()
+    try:
+        return mod.Event(enable_timing=enable_timing, **kwargs)
+    except TypeError:
+        return mod.Event(enable_timing, **kwargs) if enable_timing else mod.Event(**kwargs)
 
 
 def make_device(index: int = 0) -> torch.device:

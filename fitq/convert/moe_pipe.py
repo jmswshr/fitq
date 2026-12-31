@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.runner import available_host_ram_bytes, count_reclaimable_cache_env
 from fitq.format.records import SignVector
 
@@ -64,7 +65,7 @@ def _detect_unified_memory(device: str | torch.device | None) -> tuple[bool, int
         dev_obj = torch.device(device)
     except Exception:
         return False, None
-    if dev_obj.type != "cuda":
+    if not accel.is_gpu_device(dev_obj):
         return False, None
     try:
         from fitq.convert.runtime.compat import is_unified_memory_device, mem_get_info

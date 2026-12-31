@@ -34,6 +34,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 from fitq.budget.fisher_math import shrink_kl_pricing_enabled
 from fitq.budget.fisher_sens import (
     DEFAULT_EB_K0,
@@ -299,11 +300,11 @@ def _choose_qbg_stream_batch(
         except ValueError:
             pass
     per_stream_b = max(1, int(Bc) * int(S) * max(1, int(carry_w)) * 4)
-    if dev.type == "cuda":
+    if accel.is_gpu_device(dev):
         vram_tot = vram_total_bytes
-        if vram_tot is None and torch.cuda.is_available():
+        if vram_tot is None and accel.is_gpu_available():
             try:
-                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+                vram_tot = int(accel.get_device_properties(dev).total_memory)
             except Exception:
                 vram_tot = None
         cap_b = min(3 << 30, int(vram_tot * 0.08)) if (vram_tot is not None and vram_tot > 0) else (1 << 30)
@@ -351,7 +352,7 @@ def check_direct_probe_memory(
     if shared_memory is None:
         from fitq.convert.runtime.compat import is_unified_memory_device
 
-        shared_memory = dev.type != "cuda" or is_unified_memory_device(dev)
+        shared_memory = not accel.is_gpu_device(dev) or is_unified_memory_device(dev)
     if free_bytes is None:
         from fitq.convert.runner import available_host_ram_bytes, free_vram_bytes
 
@@ -424,14 +425,14 @@ def _build_or_get_qbg_layer_standins(
         cached = standin_cache_cpu.pop(layer_idx) if int(remaining_visits_after) <= 0 else standin_cache_cpu[layer_idx]
         pert_map = {i: t.to(dev, dtype=torch.float32, non_blocking=True) for i, t in cached[pert_spec].items()}
         bg_map = {i: t.to(dev, dtype=torch.float32, non_blocking=True) for i, t in cached[bg_spec].items()}
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
+        if accel.is_gpu_device(dev):
+            accel.synchronize(dev)
         return {pert_spec: pert_map, bg_spec: bg_map}, managed_params, exp_pidxs, dense_pidxs
 
     pair_specs = [PROBE_SPECS_20[pert_spec], PROBE_SPECS_20[bg_spec]]
     pert_map: dict[int, torch.Tensor] = {}
     bg_map: dict[int, torch.Tensor] = {}
-    cache_dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    cache_dt = torch.bfloat16 if accel.is_gpu_device(dev) else torch.float32
     elem_b = 2 if cache_dt == torch.bfloat16 else 4
     layer_cache_need = 2 * sum(int(p.numel()) * elem_b for p in managed_params)
     should_cache = int(remaining_visits_after) > 0 and (
@@ -462,8 +463,8 @@ def _build_or_get_qbg_layer_standins(
                 bg_cpu[pidx] = bg_c.to("cpu")
             del q_pert, q_bg, pert_c, bg_c
 
-    if dev.type == "cuda":
-        torch.cuda.synchronize(dev)
+    if accel.is_gpu_device(dev):
+        accel.synchronize(dev)
     if should_cache:
         standin_cache_cpu[layer_idx] = {pert_spec: pert_cpu, bg_spec: bg_cpu}
     return {pert_spec: pert_map, bg_spec: bg_map}, managed_params, exp_pidxs, dense_pidxs
@@ -609,8 +610,8 @@ def run_looped_qbg_direct(
 
     if B > 0:
         dev = torch.device(device)
-        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
-            dev = torch.device("cuda", torch.cuda.current_device())
+        if accel.is_gpu_device(dev) and dev.index is None and accel.is_gpu_available():
+            dev = torch.device(dev.type, accel.current_device(dev))
         check_direct_probe_memory(max((sum(int(u.numel) for u in us) for us in units_by_layer.values()), default=0), dev)
         old_tf32_mm = torch.backends.cuda.matmul.allow_tf32 if dev.type == "cuda" else False
         old_tf32_cn = torch.backends.cudnn.allow_tf32 if dev.type == "cuda" else False
@@ -854,7 +855,7 @@ def run_looped_qbg_direct(
                     stream_kl_sums[jb.name].extend(c_sums[jb.name])
                 n_scored_by_row.extend(c_nsc)
                 del finals
-                if dev.type == "cuda":
+                if accel.is_gpu_device(dev):
                     free_cuda_mem(dev, collect_gc=False)
 
             del W_head_dev, standin_cache_cpu
@@ -867,7 +868,7 @@ def run_looped_qbg_direct(
             if arch is not None:
                 del arch
             gc.collect()
-            if dev.type == "cuda":
+            if accel.is_gpu_device(dev):
                 free_cuda_mem(dev, collect_gc=False)
 
     return {

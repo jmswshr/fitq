@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.format.header import HxFormatError, Names
 from fitq.format.writer import PrepackedRecord, _part_nbytes, _part_view, pack_record
 
@@ -201,10 +202,9 @@ def collect_sharded_vision_names(arch: Any, st: Any, a: Any) -> list[str]:
 def _build_vision_rots(a: Any, dev: Any):
     from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
 
+    _dev_a = getattr(a, "device", None)
     vdev = dev if dev is not None else (
-        a.device
-        if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:")
-        else ("cuda" if torch.cuda.is_available() else "cpu")
+        _dev_a if (_dev_a in ("cpu", "cuda", "xpu", "mps") or accel.is_gpu_device(_dev_a)) else accel.gpu_device_type()
     )
     return Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
 
@@ -262,8 +262,8 @@ def work_vision_chunks(arch: Any, a: Any, store: Any, vision_cap_dir: Path | str
             did = True
     finally:
         del rots
-        if dev is not None and str(dev).startswith("cuda") and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if dev is not None and accel.is_gpu_device(dev) and accel.is_gpu_available():
+            accel.empty_cache(dev)
     return did
 
 
@@ -336,8 +336,8 @@ def prequantize_vision_sharded(
     finally:
         shutil.rmtree(vcap, ignore_errors=True)
         del rots
-        if dev is not None and str(dev).startswith("cuda") and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if dev is not None and accel.is_gpu_device(dev) and accel.is_gpu_available():
+            accel.empty_cache(dev)
 
     name_to_key = {k: ck for ck, ks in chunks.items() for k in ks}
     atomic_write_json(idx_path, {"sig": sig, "mode": str(a.vision), "tensors": name_to_key})

@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import torch
+from fitq.convert.runtime import accel
 
 from fitq.convert import dead_neurons, expert_fired
 from fitq.convert.cli_args import effective_starts, exact_stored, fp32_ieee, vision_records
@@ -783,7 +784,7 @@ def _make_table_row_reader(arch, k: str, dev: str):
     if k in arch.ck.blocks:
         blk_src = arch.ck.blocks[k]
         if (
-            torch.device(dev).type == "cuda"
+            accel.is_gpu_device(dev)
             and getattr(blk_src, "kind", None) in ("mxfp8", "nvfp4", "mxfp4")
         ):
             from fitq.format.blockfp import dequant_torch
@@ -1177,8 +1178,8 @@ def assemble_and_write(
                     on_head_done()
     from fitq.convert.enc.pmvit import clear_workspaces
     clear_workspaces()
-    if dev.startswith("cuda"):
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(dev):
+        accel.empty_cache(dev)
     # Only functions of the inputs go into the file (identical conversions produce identical files);
     # host, GPU, and timings go into the work directory's run.json.
     stats = {k: {kk: vv for kk, vv in v.items() if kk != "sec"} for k, v in (state["stats"] | ends["stats"]).items()}
@@ -1368,7 +1369,8 @@ def assemble_and_write(
                             if raw_v is None:
                                 if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
                                     from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
-                                    vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
+                                    _dev_a = getattr(a, "device", None)
+                                    vdev = _dev_a if (_dev_a in ("cpu", "cuda", "xpu", "mps") or accel.is_gpu_device(_dev_a)) else accel.gpu_device_type()
                                     vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
                                 raw_v = vision_records(
                                     k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
@@ -1558,7 +1560,7 @@ def assemble_and_write(
         atomic_write_json(work / "run.json", dict(
             converter=converter_version(), deploy=deploy_record(), host=platform.node(),
             toolchain=collect_toolchain_metadata(),
-            gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
+            gpu=accel.get_device_name(dev) if accel.is_gpu_device(dev) else None, seconds_this_job=time.time() - t0,
             write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
             write_pool=wstats if a.write_procs > 1 else None,
             paths=dict(model=a.model, text=a.text, coverage=a.coverage, hout=a.hout or

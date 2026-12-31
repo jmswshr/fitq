@@ -372,6 +372,68 @@ def test_streamio_xpu_device_detection_and_copy_stream_cache(monkeypatch):
     assert cache.enabled is True
 
 
+def test_accel_sm_count_uses_xpu_compute_units(monkeypatch):
+    _fake_xpu_build(monkeypatch, available=True)
+    props = types.SimpleNamespace(max_compute_units=32, gpu_eu_count=256)
+    monkeypatch.setattr(torch.xpu, "get_device_properties", lambda dev=None: props)
+    assert accel.sm_count(torch.device("xpu", 0)) == 32
+
+
+def test_maths_device_maps_cuda_and_auto_to_xpu(monkeypatch):
+    from fitq.convert.runner import maths_device
+
+    _fake_xpu_build(monkeypatch, available=True)
+    assert maths_device("auto") == "xpu:0"
+    assert maths_device("cuda") == "xpu:0"
+    assert maths_device("cuda:1") == "xpu:1"
+    assert maths_device("xpu:2") == "xpu:2"
+    assert maths_device("cpu") == "cpu"
+
+
+def test_plan_resolve_hw_honors_oneapi_and_ze_selectors(monkeypatch):
+    from fitq import plan as fq_plan
+
+    fake_gpus = [
+        {"id": "0", "vram_total_gib": 31.9, "vram_free_gib": 30.0},
+        {"id": "1", "vram_total_gib": 31.9, "vram_free_gib": 28.0},
+        {"id": "2", "vram_total_gib": 31.9, "vram_free_gib": 27.0},
+    ]
+    monkeypatch.setattr(probe, "probe_hardware", lambda target_path=".": {
+        "gpus": fake_gpus, "unified_memory": False,
+    })
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:1,2")
+    monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
+    n, free_b, uni = fq_plan._resolve_plan_hw(None)
+    assert n == 2 and free_b == int(27.0 * (1 << 30)) and uni is False
+
+    monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "opencl:cpu")
+    n, free_b, uni = fq_plan._resolve_plan_hw(None)
+    assert (n, free_b, uni) == (1, None, False)
+
+    monkeypatch.delenv("ONEAPI_DEVICE_SELECTOR")
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "0,2")
+    n, free_b, uni = fq_plan._resolve_plan_hw(None)
+    assert n == 2 and free_b == int(27.0 * (1 << 30))
+
+
+def test_gdn_scoped_matmul_ieee_skips_cuda_backend_on_xpu(monkeypatch):
+    from fitq.convert.runtime import gdn_fast
+
+    _fake_xpu_build(monkeypatch, available=True)
+
+    class _Boom:
+        @property
+        def allow_tf32(self):
+            raise AssertionError("CUDA TF32 flag read on XPU")
+
+    monkeypatch.setattr(torch.backends, "cuda", types.SimpleNamespace(matmul=_Boom()))
+    with gdn_fast._ScopedMatmulIEEE():
+        pass
+
+
 @pytest.mark.skipif(not XPU_AVAILABLE, reason="requires an Intel XPU device")
 def test_xpu_cholesky_cpu_blas_routing_exact_parity():
     from fitq.convert.cholesky import hinv_chol_cpu_single, hinv_onepass_fp64, trtri_lower_fp64

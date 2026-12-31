@@ -18,6 +18,7 @@ import os
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.clock import packing_timer
 from fitq.convert.quantizers import BitCount, Quantizer, fp16_round
 
@@ -217,16 +218,16 @@ class AsyncAmpGuard:
     def __init__(self, ctx, device: torch.device, max_pending: int = 4):
         self.ctx = ctx
         self.device = torch.device(device)
-        self.is_cuda = self.device.type == "cuda"
+        self.is_gpu = accel.is_gpu_device(self.device)
         self.max_pending = max(1, int(max_pending))
         self.ever_gpu: torch.Tensor | None = None
         self.confirmed_floored: bool = False
         self._fits_done: bool = False
         self._all_fits_clean: bool = False
         self._pending: deque = deque()
-        if self.is_cuda:
+        if self.is_gpu:
             self._ring_flags = torch.zeros(self.max_pending + 2, dtype=torch.bool, pin_memory=True)
-            self._ring_events = [torch.cuda.Event(enable_timing=False) for _ in range(self.max_pending + 2)]
+            self._ring_events = [accel.Event(enable_timing=False) for _ in range(self.max_pending + 2)]
             self._ring_pos = 0
         else:
             self._ring_flags = None
@@ -273,7 +274,7 @@ class AsyncAmpGuard:
     def check_wavefront(self, name_or_segs, Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> None:
         if self._all_fits_clean:
             return
-        if not self.is_cuda or not Wb.is_cuda:
+        if not self.is_gpu or not accel.is_gpu_tensor(Wb):
             if bool(fnz.any()):
                 self.confirmed_floored = True
                 self._record_entry(name_or_segs, Wb, q_out, fnz)
@@ -297,7 +298,7 @@ class AsyncAmpGuard:
         self._ring_pos = (self._ring_pos + 1) % len(self._ring_events)
         ev = self._ring_events[slot]
         self._ring_flags[slot : slot + 1].copy_(flag_gpu.reshape(1), non_blocking=True)
-        ev.record(torch.cuda.current_stream(self.device))
+        ev.record(accel.current_stream(self.device))
         self._pending.append((ev, slot, name_or_segs, Wb, q_out, fnz))
 
     def drain(self) -> None:
@@ -423,7 +424,7 @@ class _TileTrellisQuantizer(Quantizer):
         from fitq.convert.dense_row_shard import mm_row_invariant
         from fitq.convert.runtime.build import cuda_fast_ops
 
-        ext = cuda_fast_ops(dev) if dev.type == "cuda" else None
+        ext = cuda_fast_ops(dev) if accel.is_gpu_device(dev) else None
         for r0 in range(0, M, row_chunk):
             r1 = min(r0 + row_chunk, M)
             rc = r1 - r0
@@ -702,7 +703,7 @@ class _TileTrellisQuantizer(Quantizer):
                 if code.ldlq_fused_ok(Wb0):
                     use_dst = (
                         out_dst is not None
-                        and out_dst.is_cuda
+                        and accel.is_gpu_tensor(out_dst)
                         and out_dst.dtype == torch.float32
                         and out_dst.shape == Wb0.shape
                         and out_dst.stride(1) == 1

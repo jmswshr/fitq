@@ -29,6 +29,7 @@ from fitq.convert.cholesky import (
     trtri_lower_fp64,
 )
 from fitq.convert.runtime.compat import all_finite, mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
+from fitq.convert.runtime import accel
 
 
 class HessianError(RuntimeError):
@@ -36,11 +37,7 @@ class HessianError(RuntimeError):
 
 
 def _oom_error_types() -> tuple[type[BaseException], ...]:
-    seen: list[type[BaseException]] = []
-    for cls in (getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None)):
-        if isinstance(cls, type) and cls not in seen:
-            seen.append(cls)
-    return tuple(seen)
+    return tuple(accel.OOM_ERRORS)
 
 
 _OOM_ERRORS = _oom_error_types()
@@ -99,7 +96,7 @@ def _hinv_chol_impl(H: torch.Tensor, m: str, *, out_dtype: torch.dtype | None = 
 
 def _cuda_avail_bytes(dev: torch.device) -> int:
     free_b, _ = _cap_mem_get_info(dev)
-    cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+    cached_free = max(0, int(accel.memory_reserved(dev)) - int(accel.memory_allocated(dev)))
     return int(free_b) + cached_free
 
 
@@ -161,14 +158,14 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float, *, inplace: b
 def _move_cpu_u_to_dev(U_cpu: torch.Tensor, orig_dev: torch.device, out_dtype: torch.dtype | None) -> torch.Tensor:
     if out_dtype is not None and U_cpu.dtype != out_dtype:
         U_cpu = U_cpu.to(dtype=out_dtype)
-    if orig_dev.type == "cuda":
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(orig_dev):
+        accel.empty_cache(orig_dev)
     try:
         return U_cpu.to(orig_dev)
     except BaseException as e:
-        if orig_dev.type == "cuda" and is_oom_error(e):
+        if accel.is_gpu_device(orig_dev) and is_oom_error(e):
             gc.collect()
-            torch.cuda.empty_cache()
+            accel.empty_cache(orig_dev)
             return U_cpu.to(orig_dev)
         raise
 
@@ -209,7 +206,7 @@ def hinv_chol(
         raise HessianError(f"{what}: Hessian contains NaN or Inf before Cholesky")
     orig_dev = H.device
     use_cpu_fast = (
-        orig_dev.type == "cuda"
+        accel.is_gpu_device(orig_dev)
         and should_use_cpu_cholesky(
             orig_dev,
             int(H.shape[-1]),
@@ -217,7 +214,7 @@ def hinv_chol(
         )
     )
     use_cpu_fallback = False
-    if orig_dev.type == "cuda" and not use_cpu_fast:
+    if accel.is_gpu_device(orig_dev) and not use_cpu_fast:
         mat_bytes = int(H.numel()) * 8
         if mat_bytes >= _CPU_FALLBACK_MIN_BYTES:
             # In-place blocked TRTRI cuts peak working set by 1.0x FP64 matrix vs solve_triangular(L, eye).
@@ -228,7 +225,7 @@ def hinv_chol(
             need_bytes = int(extra_mult * mat_bytes)
             avail_b = _cuda_avail_bytes(orig_dev)
             if need_bytes > int(0.85 * avail_b):
-                torch.cuda.empty_cache()
+                accel.empty_cache(orig_dev)
                 avail_b = _cuda_avail_bytes(orig_dev)
             if need_bytes > int(0.85 * avail_b):
                 use_cpu_fallback = True
@@ -248,14 +245,14 @@ def hinv_chol(
             try:
                 U = _hinv_chol_impl(H, m, out_dtype=out_dtype)
             except BaseException as e:
-                if orig_dev.type == "cuda" and (is_oom_error(e) or _is_cusolver_alloc_error(e)):
+                if accel.is_gpu_device(orig_dev) and (is_oom_error(e) or _is_cusolver_alloc_error(e)):
                     kind = "cuSOLVER handle/alloc error" if _is_cusolver_alloc_error(e) else "OOM"
                     print(
                         f"  [hinv_chol] {what}: GPU FP64 Cholesky {kind} on {tuple(H.shape)}; "
                         f"retrying exact FP64 CPU Cholesky",
                         flush=True,
                     )
-                    torch.cuda.empty_cache()
+                    accel.empty_cache(orig_dev)
                     U_cpu = _hinv_chol_impl(H.detach().cpu(), m, out_dtype=out_dtype)
                     U = _move_cpu_u_to_dev(U_cpu, orig_dev, out_dtype)
                     del U_cpu
@@ -294,7 +291,7 @@ def _cuda_batch_chunk_size(
     avail_b = _cuda_avail_bytes(dev)
     usable = int(budget_frac * avail_b) - int(out_bytes_total)
     if need_per * B > usable:
-        torch.cuda.empty_cache()
+        accel.empty_cache(dev)
         avail_b = _cuda_avail_bytes(dev)
         usable = int(budget_frac * avail_b) - int(out_bytes_total)
     return max(1, min(B, max(0, usable) // need_per))
@@ -382,11 +379,11 @@ def hinv_chol_batch(
     res_dtype = out_dtype if out_dtype is not None else torch.float64
     if B == 0:
         return torch.empty((0, n, n), dtype=res_dtype, device=Hs.device).transpose(-1, -2)
-    if Hs.device.type == "cuda" and should_use_cpu_cholesky(Hs.device, n, batch_size=B):
+    if accel.is_gpu_device(Hs.device) and should_use_cpu_cholesky(Hs.device, n, batch_size=B):
         return hinv_chol_batch_cpu_overlapped(
             Hs, labels, m, out_dtype, err_cls=HessianError, assume_finite=_assume_finite
         )
-    if B == 1 or Hs.device.type != "cuda":
+    if B == 1 or not accel.is_gpu_device(Hs.device):
         seq = [hinv_chol(Hs[i], labels[i], mode=m, out_dtype=out_dtype, _assume_finite=_assume_finite) for i in range(B)]
         out = torch.empty((B, n, n), dtype=res_dtype, device=Hs.device).transpose(-1, -2)
         for i, u in enumerate(seq):
@@ -433,7 +430,7 @@ def hinv_chol_batch(
                 f"falling back to per-item hinv_chol",
                 flush=True,
             )
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
             if out is None:
                 out = torch.empty((B, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
             for k in range(s1 - s0):
@@ -567,7 +564,7 @@ def precompute_ldlq_batch(
         raise ValueError(f"precompute_ldlq_batch: len(whats)={len(whats)} != batch size {B}")
     if B == 0:
         return []
-    if B == 1 or Hs[0].device.type != "cuda":
+    if B == 1 or not accel.is_gpu_device(Hs[0].device):
         return [precompute_ldlq(H, damp, d, w) for H, w in zip(Hs, whats)]
 
     dev = Hs[0].device
@@ -597,7 +594,7 @@ def precompute_ldlq_batch(
                 f"falling back to per-item precompute_ldlq",
                 flush=True,
             )
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
             for H_i, w_i in zip(sub_h, sub_w):
                 results.append(precompute_ldlq(H_i, damp, d, w_i))
         else:
@@ -636,7 +633,7 @@ def precompute_ldlq(
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
-    if H.device.type == "cuda" and should_use_cpu_cholesky(H.device, int(H.shape[-1])):
+    if accel.is_gpu_device(H.device) and should_use_cpu_cholesky(H.device, int(H.shape[-1])):
         res = precompute_ldlq_cpu_single(H, damp, d, what, mode=hinv_mode(), err_cls=HessianError)
         if cache is not None and cache_key is not None:
             cache.put(cache_key, res)
@@ -751,7 +748,7 @@ def _batch_precompute_ldlq_multi(
         if storage_counts[s_key] == 1:
             uniq_by_shape.setdefault((H.device, int(H.shape[0]), d_q), []).append((s_key, H, what))
     for (dev, _, d_q), entries in uniq_by_shape.items():
-        if dev.type == "cuda" and len(entries) >= 2:
+        if accel.is_gpu_device(dev) and len(entries) >= 2:
             pres = precompute_ldlq_batch(
                 [e[1] for e in entries], damp, d_q, [e[2] for e in entries],
                 _share_batch=len(entries) == len(jobs) and d_q == 16,
@@ -899,7 +896,7 @@ def _ldlq_steps(
     assert G % d == 0 and n_in % d == 0, (G, d, n_in)
     B = _lazy_size(n_in, d, G, lazy)
     Q = torch.empty_like(W_work)
-    use_fused_q = bool(getattr(q, "_supports_ldlq_fused", False) and d == 16 and W_work.is_cuda)
+    use_fused_q = bool(getattr(q, "_supports_ldlq_fused", False) and d == 16 and accel.is_gpu_tensor(W_work))
     W1_buf = torch.empty((n_out, B), dtype=W_work.dtype, device=W_work.device)
     E1_buf = torch.empty((n_out, B), dtype=W_work.dtype, device=W_work.device) if B < n_in else None
     for i1 in range(0, n_in, B):

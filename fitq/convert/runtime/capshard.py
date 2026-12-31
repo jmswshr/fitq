@@ -42,6 +42,7 @@ from types import SimpleNamespace
 
 import torch
 
+from fitq.convert.runtime import accel
 FORMAT = "fitq.capshard/1"
 COMP_FORMAT = "fitq.compshard/1"
 ACCUM_STATE_FILE = "accum_state.json"
@@ -376,7 +377,7 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
                      for i, k in enumerate(meta["up_keys"]) for kind in ("C", "N"))
     items.sort(key=lambda item: owners[item[1]][item[2]].numel(), reverse=True)
     rot = int(j) % max(1, len(items))
-    stage = [(v.numel(), v.is_cuda) for owner in owners.values() for v in owner.values()
+    stage = [(v.numel(), accel.is_gpu_tensor(v)) for owner in owners.values() for v in owner.values()
              if v.device.type != "cpu" or v.dtype != torch.float64]
     scratch = None
     if stage:

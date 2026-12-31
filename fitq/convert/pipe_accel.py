@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.convert.dense_row_shard import validate_loaded_dense_part
 from fitq.convert.moe_pipe import (
     DEFAULT_MOE_PIPE_DISK_RESERVE_BYTES,
@@ -57,7 +58,7 @@ MAX_MULTISTREAM_GROUPS = 4
 MULTISTREAM_VRAM_RESERVE_BYTES = 2 << 30          # keep >= 2 GiB free VRAM headroom
 MULTISTREAM_PER_STREAM_OVERHEAD_BYTES = 192 << 20  # workspace + cuBLAS scratch per side stream
 
-_BY_CODE_STREAMS: dict[tuple[int, int], torch.cuda.Stream] = {}
+_BY_CODE_STREAMS: dict[tuple[int, int], Any] = {}
 _BY_CODE_STREAMS_LOCK = threading.Lock()
 _CUDA_LINALG_INIT: set[int] = set()
 
@@ -86,7 +87,9 @@ def _is_cuda_handle_alloc_error(exc: BaseException) -> bool:
 
 def _ensure_cuda_linalg_initialized(dev: torch.device) -> bool:
     """Warm up PyTorch's lazy cuSOLVER/linalg wrapper once on the main thread before multi-thread dispatch."""
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if torch.device(dev).type != "cuda":
+        return True
+    dev_idx = dev.index if dev.index is not None else accel.current_device(dev)
     if dev_idx in _CUDA_LINALG_INIT:
         return True
     with _BY_CODE_STREAMS_LOCK:
@@ -103,7 +106,7 @@ def _ensure_cuda_linalg_initialized(dev: torch.device) -> bool:
                 if not _is_cuda_handle_alloc_error(exc):
                     raise
                 if attempt == 0:
-                    torch.cuda.empty_cache()
+                    accel.empty_cache(dev)
                     continue
                 return False
         return False
@@ -1001,16 +1004,16 @@ class AsyncCaptureMerger:
 # ----------------------------------------------------------------------------------------------------------------------
 # Multi-stream concurrent by_code packing (twosided.round_items)
 # ----------------------------------------------------------------------------------------------------------------------
-def get_by_code_streams(dev: torch.device, n: int) -> list[torch.cuda.Stream]:
-    """Return ``n`` persistent side CUDA streams on ``dev`` (reusing caching-allocator blocks)."""
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+def get_by_code_streams(dev: torch.device, n: int) -> list[Any]:
+    """Return ``n`` persistent side GPU streams on ``dev`` (reusing caching-allocator blocks)."""
+    dev_idx = dev.index if dev.index is not None else accel.current_device(dev)
     with _BY_CODE_STREAMS_LOCK:
-        out: list[torch.cuda.Stream] = []
+        out: list[Any] = []
         for i in range(int(n)):
             key = (dev_idx, i)
             st = _BY_CODE_STREAMS.get(key)
             if st is None:
-                st = torch.cuda.Stream(dev)
+                st = accel.Stream(dev)
                 _BY_CODE_STREAMS[key] = st
             out.append(st)
         return out
@@ -1148,9 +1151,9 @@ def plan_multistream_waves(
     return waves
 
 
-def _record_tensors_on_stream(tensors, stream: torch.cuda.Stream) -> None:
+def _record_tensors_on_stream(tensors, stream: Any) -> None:
     for t in tensors:
-        if isinstance(t, torch.Tensor) and t.is_cuda:
+        if isinstance(t, torch.Tensor) and accel.is_gpu_tensor(t):
             t.record_stream(stream)
 
 
@@ -1174,9 +1177,9 @@ def run_multistream_wave(
         raw_free = int(_cap_mem_get_info(dev)[0])
         if (
             raw_free < MULTISTREAM_VRAM_RESERVE_BYTES
-            and int(torch.cuda.memory_reserved(dev)) > int(torch.cuda.memory_allocated(dev))
+            and int(accel.memory_reserved(dev)) > int(accel.memory_allocated(dev))
         ):
-            torch.cuda.empty_cache()
+            accel.empty_cache(dev)
     except Exception:
         pass
     if not _ensure_cuda_linalg_initialized(dev):
@@ -1184,7 +1187,7 @@ def run_multistream_wave(
         for task in wave:
             merged_seq.update(run_task_fn(task))
         return merged_seq
-    main = torch.cuda.current_stream(dev)
+    main = accel.current_stream(dev)
     streams = get_by_code_streams(dev, len(wave))
     for st in streams:
         st.wait_stream(main)
@@ -1195,9 +1198,9 @@ def run_multistream_wave(
     errs: list[BaseException] = []
     err_lock = threading.Lock()
 
-    def _worker(slot: int, task: dict, st: torch.cuda.Stream) -> None:
+    def _worker(slot: int, task: dict, st: Any) -> None:
         try:
-            with torch.cuda.device(dev), torch.cuda.stream(st):
+            with accel.device_ctx(dev), accel.stream(st):
                 results[slot] = run_task_fn(task)
         except BaseException as exc:
             with err_lock:

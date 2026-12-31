@@ -46,6 +46,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 from fitq.budget.inspect_model import AllocUnit, inspect_model
 from fitq.budget.probe_math import (
     HEAD_ALLOWED_20,
@@ -411,8 +412,8 @@ def _build_layer_standin_deltas(
                         W[e0:e1], _pair, seed=p_seed + e0 * 31, rot_out=True, rot_in_max=rot_in_max,
                         expert_batch=ex_b, compute_dev=dev, destination=dst[tname][e0:e1],
                     )
-                if dev.type == "cuda" and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                if accel.is_gpu_device(dev) and accel.is_gpu_available():
+                    accel.empty_cache(dev)
 
             ro_map, _ = shared_store.get_or_create_striped(
                 blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num, ranges=ranges,
@@ -556,7 +557,7 @@ def _accumulate_free_routing_energy(
     if (
         gu_same
         and dn_same
-        and x_flat.is_cuda
+        and accel.is_gpu_tensor(x_flat)
         and _can_use_grouped_mm(ex_mod, x_flat)
     ):
         offs = torch.cumsum(counts, 0).to(torch.int32)
@@ -715,9 +716,9 @@ def run_fisher_sensitivity(
             manifest_domain_weights = dw_loaded
 
     dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
-        dev = torch.device("cuda", torch.cuda.current_device())
-    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    if accel.is_gpu_device(dev) and dev.index is None and accel.is_gpu_available():
+        dev = torch.device(dev.type, accel.current_device(dev))
+    dtype = torch.bfloat16 if accel.is_gpu_device(dev) else torch.float32
 
     from fitq.budget.sens_fast import (
         align_chunk_and_fwd_bs,
@@ -733,7 +734,7 @@ def run_fisher_sensitivity(
         (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
         default=0,
     )
-    huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
+    huge_layer_vram = bool(accel.is_gpu_device(dev) and max_layer_bf16_b > (16 << 30))
     eff_offload_experts = (
         "always" if (huge_layer_vram and str(offload_experts) == "auto") else offload_experts
     )
@@ -813,7 +814,7 @@ def run_fisher_sensitivity(
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
-            is_uni_cuda = bool(dev.type == "cuda" and torch.cuda.is_available() and is_unified_memory_device(dev))
+            is_uni_cuda = bool(accel.is_gpu_device(dev) and accel.is_gpu_available() and is_unified_memory_device(dev))
             configure_unified_cuda_allocator(
                 dev, stage="fisher_sens", log_fn=(lambda m: print(m, flush=True)) if here_idx == 0 else (lambda _m: None),
             )
@@ -884,13 +885,13 @@ def run_fisher_sensitivity(
                 )
                 head_dW = (q_h.to(dev, dtype=torch.float32) - W_head).detach()
                 del q_h
-            offload_head = bool(dev.type == "cuda" and (W_head.numel() * 4) >= (512 << 20))
+            offload_head = bool(accel.is_gpu_device(dev) and (W_head.numel() * 4) >= (512 << 20))
             if offload_head:
                 W_head = W_head.to("cpu")
                 if head_dW is not None:
                     head_dW = head_dW.to("cpu")
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                if accel.is_gpu_available():
+                    accel.empty_cache(dev)
 
             # Process rows in memory-bounded chunks (keeping host RAM & VRAM low!)
             probe_h = arch.embed(ids[:1, : min(S, 8)]).to(dev, dtype=dtype)
@@ -1154,8 +1155,8 @@ def run_fisher_sensitivity(
                         del dx_fin
                     del h_last_req, h_fin, g_fin
                 del h_last, W_head_dev, head_dW_dev
-                if offload_head and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                if offload_head and accel.is_gpu_available():
+                    accel.empty_cache(dev)
 
                 # 3. Single reverse sweep over sched (A-1 .. 0)
                 t_bwd_start = time.monotonic()
@@ -1184,7 +1185,7 @@ def run_fisher_sensitivity(
                         layer_offloaded = bool(
                             has_fused_ex and ex_mod is not None and (
                                 bool(getattr(ex_mod, "_offload_experts", False))
-                                or (dev.type == "cuda" and ex_mod.gate_up_proj.device.type == "cpu")
+                                or (accel.is_gpu_device(dev) and ex_mod.gate_up_proj.device.type == "cpu")
                             )
                         )
                         stream_ex_flag, stream_ex_reason = resolve_stream_expert_standins(
@@ -1323,7 +1324,7 @@ def run_fisher_sensitivity(
                                 prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
                                 try:
                                     # Force deterministic FlashAttention backward (eliminates dQ atomicAdd drift).
-                                    if dev.type == "cuda":
+                                    if accel.is_gpu_device(dev):
                                         torch.use_deterministic_algorithms(True, warn_only=False)
                                     with torch.enable_grad():
                                         yb = run_app(arch, lmod, l_i, xb, c_ids[i:j, :Si], app_idx, is_looped)
@@ -1350,7 +1351,7 @@ def run_fisher_sensitivity(
                                         del dx
                                 finally:
                                     routed.clear()
-                                    if dev.type == "cuda":
+                                    if accel.is_gpu_device(dev):
                                         torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
                                     for h in handles:
                                         h.remove()
@@ -1471,14 +1472,14 @@ def run_fisher_sensitivity(
                         ex_score_bufs.clear()
                         release_layer_mod(arch, lmod)
                         del lmod, ex_mod, x_app_all, spec_w_by_pid, params_by_uid, unit_by_uid, dense_mod_map, expert_units
-                        if (defer_ex_std or stream_ex_layer) and dev.type == "cuda" and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                        if (defer_ex_std or stream_ex_layer) and accel.is_gpu_device(dev) and accel.is_gpu_available():
+                            accel.empty_cache(dev)
                 chunk_ple_stack.close()
                 del G_cur
                 if shared_expert_store is not None:
                     shared_expert_store.evict_standin_blobs()
                     gc.collect()
-                if dev.type == "cuda":
+                if accel.is_gpu_device(dev):
                     free_cuda_mem(dev, collect_gc=False)
                 if ckpt_on:
                     _ckpt_extra = dict(hout_acc.ckpt_extra_for_chunk() or {}) if hout_acc is not None else {}
@@ -1529,7 +1530,7 @@ def run_fisher_sensitivity(
             if arch is not None:
                 del arch
             gc.collect()
-            if dev.type == "cuda":
+            if accel.is_gpu_device(dev):
                 free_cuda_mem(dev, collect_gc=False)
             restore_fp32_state(saved_fp32)
     elif emit_hout is not None:

@@ -10,6 +10,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 from .ux import fast_gdn_requested
 
 try:
@@ -43,9 +44,10 @@ class _ScopedMatmulIEEE:
         self.prev: bool | None = None
 
     def __enter__(self):
-        self.prev = bool(torch.backends.cuda.matmul.allow_tf32)
-        if self.prev:
-            torch.backends.cuda.matmul.allow_tf32 = False
+        if accel.gpu_device_type() == "cuda":
+            self.prev = bool(torch.backends.cuda.matmul.allow_tf32)
+            if self.prev:
+                torch.backends.cuda.matmul.allow_tf32 = False
         return self
 
     def __exit__(self, *_exc):
@@ -60,13 +62,15 @@ def fast_gdn_enabled(dev=None) -> bool:
     from fitq.convert.runtime.compat import _cuda_device_capability, triton_cuda_arch_ok
     if dev is not None:
         return triton_cuda_arch_ok(dev)
+    if accel.gpu_device_type() == "xpu":
+        return triton_cuda_arch_ok(None)
     if getattr(torch.version, "hip", None):
         return True
     try:
         return _cuda_device_capability(None)[0] >= 8
     except Exception:
         # CPU-only environment (no CUDA runtime/driver): allow wrapper installation;
-        # actual kernel dispatch checks tensor.is_cuda and device capability.
+        # actual kernel dispatch checks the tensor's device and capability.
         return True
 
 
@@ -339,7 +343,7 @@ def fast_causal_conv1d_fn(
     """Drop-in Triton replacement for transformers ``causal_conv1d_fn``."""
     act = None if activation is None else str(activation).lower()
     if (
-        not hidden_states.is_cuda
+        not accel.is_gpu_tensor(hidden_states)
         or not fast_gdn_enabled(hidden_states.device)
         or hidden_states.ndim != 3
         or weight.ndim != 2
@@ -725,7 +729,7 @@ def _can_use_fast_chunk_gdn(
     chunk_size: int,
     kwargs: dict[str, Any],
 ) -> bool:
-    if not (query.is_cuda and key.is_cuda and value.is_cuda):
+    if not (accel.is_gpu_tensor(query) and accel.is_gpu_tensor(key) and accel.is_gpu_tensor(value)):
         return False
     if not fast_gdn_enabled(query.device):
         return False
@@ -786,7 +790,7 @@ def make_fast_causal_conv1d(fallback_fn):
     ):
         act = None if activation is None else str(activation).lower()
         if (
-            not hidden_states.is_cuda
+            not accel.is_gpu_tensor(hidden_states)
             or not fast_gdn_enabled(hidden_states.device)
             or hidden_states.ndim != 3
             or weight.ndim != 2

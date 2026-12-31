@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 from fitq.convert.families._common import (
     CarryStreamLayout,
     HostTableCache,
@@ -159,8 +160,8 @@ def _sparse_attn_q_chunk(
     if free_b is None and device is not None:
         try:
             dev_obj = torch.device(device)
-            if dev_obj.type == "cuda" and torch.cuda.is_available():
-                free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+            if accel.is_gpu_device(dev_obj) and accel.is_gpu_available():
+                free_b = int(accel.mem_get_info(dev_obj)[0])
         except Exception:
             free_b = None
     if free_b is not None and free_b >= (28 << 30):

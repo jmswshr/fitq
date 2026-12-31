@@ -26,6 +26,8 @@ import os
 
 import torch
 
+from fitq.convert.runtime import accel
+
 _TRITON_OK = False
 try:
     import triton
@@ -37,7 +39,7 @@ except ImportError:
     tl = None
 
 SYRK_MODES = ("auto", "triton", "torch")
-_LUT_CACHE: dict[tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_LUT_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def syrk_mode() -> str:
@@ -51,8 +53,8 @@ def _get_lower_lut(D: int, BM: int, BN: int, group_m: int, device: torch.device)
     """L2-swizzled lower-triangle tile coordinates (rm, cn) intersecting row >= col, largest strips first."""
     nm = (D + BM - 1) // BM
     nn = (D + BN - 1) // BN
-    dev_idx = device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
-    key = (dev_idx, nm, nn, (BM << 16) | (BN << 4) | group_m)
+    dev_idx = device.index if device.index is not None else (accel.current_device(device) if accel.is_gpu_device(device) else -1)
+    key = (device.type, dev_idx, nm, nn, (BM << 16) | (BN << 4) | group_m)
     got = _LUT_CACHE.get(key)
     if got is not None:
         return got
@@ -268,8 +270,8 @@ def triton_syrk(
     """
     if not _TRITON_OK:
         raise RuntimeError("triton_syrk requires Triton, which is not installed")
-    if X.dim() != 2 or not X.is_cuda:
-        raise ValueError(f"triton_syrk requires a 2D CUDA tensor, got shape={tuple(X.shape)} device={X.device}")
+    if X.dim() != 2 or not accel.is_gpu_tensor(X):
+        raise ValueError(f"triton_syrk requires a 2D GPU tensor, got shape={tuple(X.shape)} device={X.device}")
     if X.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(f"triton_syrk supports bfloat16 and float32, got {X.dtype}")
     mode_map = {"sym": 0, "lower": 1, "packed": 2, "acc_fp64": 3}
@@ -300,7 +302,7 @@ def triton_syrk(
 
     even_k = (N % BK == 0)
     even_d = (D % BM == 0) and (D % BN == 0)
-    with torch.cuda.device(X.device):
+    with accel.device_ctx(X.device):
         if split_k == 1 and mode_id == 3:
             # Keep _syrk_lower_kernel strictly FP32/BF16 (<= 64 KiB SMEM, 0 spills): compute sym FP32 then add into FP64 out
             tmp = torch.empty((D, D), dtype=torch.float32, device=X.device)
@@ -338,7 +340,7 @@ def triton_syrk(
 
 
 def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
-    if mode == "torch" or not X.is_cuda or X.dim() != 2:
+    if mode == "torch" or not accel.is_gpu_tensor(X) or X.dim() != 2:
         return False
     if mode == "triton":
         if not _TRITON_OK:
@@ -409,7 +411,7 @@ def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) 
     """
     if H.numel() == 0:
         return True
-    if H.is_cuda and os.environ.get("FITQ_GRAM_PSD_CPU", "").strip().lower() in ("1", "true", "yes"):
+    if accel.is_gpu_tensor(H) and os.environ.get("FITQ_GRAM_PSD_CPU", "").strip().lower() in ("1", "true", "yes"):
         H = H.detach().to("cpu")
     Hc = H.to(dtype=torch.float32, copy=True)
     if not symmetric:
@@ -520,7 +522,7 @@ def syrk_gram(
         H = X.T @ X
     else:
         from fitq.convert.runtime.compat import mm_f32
-        if X.is_cuda and X.dtype in (torch.bfloat16, torch.float16):
+        if accel.is_gpu_tensor(X) and X.dtype in (torch.bfloat16, torch.float16):
             H = mm_f32(X.T, X)
         else:
             Xt = X.T.contiguous()

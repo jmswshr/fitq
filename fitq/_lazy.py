@@ -27,6 +27,12 @@ class LazyModule:
         self._mod: Any = None
 
     def _load(self) -> Any:
+        import sys
+
+        current = sys.modules.get(self._module_name)
+        if current is not None:
+            self._mod = current
+            return current
         if self._mod is None:
             try:
                 self._mod = importlib.import_module(self._module_name)

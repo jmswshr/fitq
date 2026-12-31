@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import torch
 
+from fitq.convert.runtime import accel
+
 TABLE_KINDS = ("int8row", "packedrow")
 PACKED_ROW_KINDS = ("packedrow",)
 PIECE = 256
@@ -459,8 +461,8 @@ def _default_table_chunk_rows(d: int, device) -> int:
     max_rows = 65536
     try:
         dev_obj = torch.device(device)
-        if dev_obj.type == "cuda" and torch.cuda.is_available():
-            free_b, _ = torch.cuda.mem_get_info(dev_obj)
+        if accel.is_gpu_device(dev_obj) and accel.is_gpu_available():
+            free_b, _ = accel.mem_get_info(dev_obj)
             budget_b = max(32 << 20, min(128 << 20, int(free_b) // 12))
             max_rows = 262144
     except Exception:
@@ -518,7 +520,7 @@ def encode_table_streamed(
             cc, ce = _code_fields(name, code_desc)
             rw = row_words(d, cc.V, cc.kS)
             streams_u32 = np.empty((R, rw), dtype=np.uint32)
-            use_dev_pack = (torch.device(device).type == "cuda")
+            use_dev_pack = accel.is_gpu_device(device)
             with torch.no_grad():
                 for r0 in range(0, R, chunk_rows):
                     r1 = min(R, r0 + chunk_rows)
@@ -685,7 +687,7 @@ def encode_table_stripe_to_files(
     data_key, row_b = table_packed_row_bytes(d, choice)
     is_code = isinstance(choice, CodeChoice)
     cc = _code_fields(name, choice.describe())[0] if is_code else None
-    use_dev_pack = is_code and (torch.device(device).type == "cuda")
+    use_dev_pack = is_code and accel.is_gpu_device(device)
 
     chunks = [(c0, min(r1, c0 + chunk_rows)) for c0 in range(r0, r1, chunk_rows)]
     prefetch_fn = getattr(read_rows, "prefetch_cpu", None)

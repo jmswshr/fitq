@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
 from fitq.convert.mapped_rows import gather_mapped_rows
@@ -119,7 +120,7 @@ def cuda_total_vram_bytes(device) -> int | None:
         d = torch.device(device)
     except (TypeError, ValueError, RuntimeError):
         return None
-    if d.type != "cuda" or not torch.cuda.is_available():
+    if not accel.is_gpu_device(d) or not accel.is_gpu_available():
         return None
     try:
         _, total_b = _cap_mem_get_info(d)
@@ -166,7 +167,7 @@ def _route_softmax_flag(self, hidden_states):
 def _route_sigmoid_bias(self, hidden_states):
     """FP32 logits, top-k of ``logits + e_score_correction_bias`` (lowest-index tie-break), sigmoid weights."""
     x = hidden_states.reshape(-1, self.weight.shape[1])
-    if x.is_cuda and x.dtype == self.weight.dtype and not torch.is_grad_enabled():
+    if accel.is_gpu_tensor(x) and x.dtype == self.weight.dtype and not torch.is_grad_enabled():
         logits = mm_f32(x, self.weight.t())
     else:
         logits = F.linear(x.float(), self.weight.float())
@@ -555,7 +556,7 @@ def _is_standard_swiglu_experts(ex, post_expert_fn) -> bool:
 
 def _can_use_grouped_mm_autograd(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
     return (
-        hidden_states.is_cuda and not getattr(torch.version, "hip", None)
+        hidden_states.device.type == "cuda" and not getattr(torch.version, "hip", None)
         and hidden_states.dtype == torch.bfloat16
         and ex.gate_up_proj.dtype == hidden_states.dtype and ex.down_proj.dtype == hidden_states.dtype
         and not getattr(ex, "_force_loop", False) and hasattr(F, "grouped_mm")
@@ -791,7 +792,7 @@ def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None,
     grad_on = torch.is_grad_enabled()
     dtypes = (torch.bfloat16,) if grad_on else (torch.bfloat16, torch.float16)
     return (
-        hidden_states.is_cuda and not getattr(torch.version, "hip", None)
+        hidden_states.device.type == "cuda" and not getattr(torch.version, "hip", None)
         and hidden_states.dtype in dtypes
         and ex.gate_up_proj.dtype == hidden_states.dtype and ex.down_proj.dtype == hidden_states.dtype
         and (allow_grad or not grad_on) and not getattr(ex, "_force_loop", False)
@@ -938,7 +939,7 @@ def dispatch_grouped_experts(
     wts = top_k_weights.reshape(-1)[order]
     if (
         accum_dtype in (None, torch.float32)
-        and ex.gate_up_proj.is_cuda and ex.down_proj.is_cuda
+        and ex.gate_up_proj.device.type == "cuda" and ex.down_proj.device.type == "cuda"
         and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn, allow_grad=True)
     ):
         counts_t = torch.bincount(flat, minlength=ex.num_experts)[: ex.num_experts]

@@ -23,6 +23,7 @@ import threading
 from collections.abc import Callable
 
 import torch
+from fitq.convert.runtime import accel
 
 _TRITON_OK = False
 try:
@@ -59,7 +60,7 @@ def lookup_triton(x: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
     bits = x.contiguous().view(torch.int16).reshape(-1)
     out = torch.empty_like(bits)
     tab = table.view(torch.int16)
-    with torch.cuda.device(x.device):
+    with accel.device_ctx(x.device):
         for i0 in range(0, bits.numel(), _MAX_ELEMENTS):
             src, dst = bits[i0:i0 + _MAX_ELEMENTS], out[i0:i0 + _MAX_ELEMENTS]
             n = src.numel()
@@ -93,13 +94,13 @@ class Bf16Table:
                     if tab.dtype != torch.bfloat16 or tab.shape != (65536,):
                         raise TypeError(f"Bf16Table: the function returned {tab.dtype} {tuple(tab.shape)} for 65,536 BF16 values")
                     tab = tab.contiguous()
-                    if tab.is_cuda:
-                        torch.cuda.current_stream(tab.device).synchronize()   # complete before another stream can read it
+                    if accel.is_gpu_tensor(tab):
+                        accel.current_stream(tab.device).synchronize()   # complete before another stream can read it
                     self._tables[device] = tab
         return tab
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        if x.dtype != torch.bfloat16 or not x.is_cuda or x.requires_grad or x.numel() == 0:
+        if x.dtype != torch.bfloat16 or not accel.is_gpu_tensor(x) or x.requires_grad or x.numel() == 0:
             return self.fn(x)
         from fitq.convert.runtime.compat import triton_cuda_arch_ok
         tab = self.table(x.device)

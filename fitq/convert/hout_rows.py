@@ -4,6 +4,8 @@
 from contextvars import ContextVar
 from types import SimpleNamespace
 
+from fitq.convert.runtime import accel
+
 
 def grouped_rows(rows, ex, chunk_size, seq):
     """Share only uploads. Each row keeps its own sort, grouped products and slot reduction."""
@@ -80,11 +82,11 @@ def window_size(arch, layer, length, *, memory=None, capture=None):
                    or set(m._forward_hooks) - allowed for m in layer.modules())):
         return 1
     if memory is None:
-        if torch.device(arch.dev).type != "cuda":
+        if not accel.is_gpu_device(arch.dev):
             return 1
         available, _ = mem_get_info(arch.dev)
         # The attention tiler reads physical free memory, even with a process cap.
-        memory = available, torch.cuda.get_device_properties(arch.dev).total_memory
+        memory = available, accel.get_device_properties(arch.dev).total_memory
     free, total = memory
     # Extra live rows must never change the adaptive sparse-attention tile length.
     if not arch.fixed_hout_attention(layer, length, total):
@@ -155,7 +157,7 @@ def run_replay(arch, layer, index, items, ids, size, capture, back, done, guard)
     def window():
         # Recheck after prior rows have populated dense statistics and tap buffers.
         limit = size
-        if torch.device(arch.dev).type == "cuda":
+        if accel.is_gpu_device(arch.dev):
             limit = min(size, window_size(arch, layer, ids.shape[1], capture=capture))
         rows = []
         for _ in range(limit):

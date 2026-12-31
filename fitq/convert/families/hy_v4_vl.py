@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from fitq.convert.runtime import accel
 from fitq.convert.families._common import CarryStreamLayout, apply_rotary_emb_pairs, topk_lowest
 from fitq.convert.families.hy_v4_flash import (
     HyV4FlashArch,
@@ -132,7 +133,7 @@ class HyV4Attention(nn.Module):
             end = min(start + 256, x.size(1))
             slots = None if indices is None else indices[:, start:end]
             args = (q[:, start:end], k[:, :end], v[:, :end], sink, slots, start, q.size(-1) ** -0.5)
-            if q.is_cuda and torch.is_grad_enabled() and q.requires_grad:
+            if accel.is_gpu_tensor(q) and torch.is_grad_enabled() and q.requires_grad:
                 out = checkpoint(_attend, *args, use_reentrant=False, preserve_rng_state=False)
             else:
                 out = _attend(*args)

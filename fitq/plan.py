@@ -115,6 +115,23 @@ def _resolve_plan_hw(
     if raw and raw.lower() != "auto":
         sel_ids = [p.strip() for p in raw.split(",") if p.strip()]
     else:
+        oneapi = os.environ.get("ONEAPI_DEVICE_SELECTOR")
+        if oneapi is not None and oneapi.strip():
+            from fitq.convert.runtime.subprocess_orch import _parse_oneapi_selector
+
+            xpu_ids = _parse_oneapi_selector(oneapi)
+            if xpu_ids is not None:
+                if not xpu_ids:
+                    return 1, None, False
+                sel_ids = xpu_ids
+        ze = os.environ.get("ZE_AFFINITY_MASK")
+        if sel_ids is None and ze is not None and ze.strip():
+            from fitq.convert.runtime.subprocess_orch import _parse_ze_affinity
+
+            ze_ids = _parse_ze_affinity(ze)
+            if ze_ids:
+                sel_ids = ze_ids
+    if sel_ids is None:
         for env_k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
             if env_k in os.environ:
                 ev = os.environ[env_k].strip()

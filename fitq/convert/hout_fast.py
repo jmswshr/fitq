@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 
+from fitq.convert.runtime import accel
 
 def hout_batch_rows() -> int:
     """Return ``FITQ_HOUT_BATCH_ROWS`` (default 1 = stock single-row; 2..8 enables batched H_out)."""
@@ -349,10 +350,10 @@ def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
         return torch.empty((0,), dtype=t.dtype, device=t.device)
     tc = t.detach().contiguous()
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
-    if tc.is_cuda and _TRITON_OK and triton_cuda_arch_ok(tc.device) and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+    if accel.is_gpu_tensor(tc) and _TRITON_OK and triton_cuda_arch_ok(tc.device) and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
         blk = 256 if n <= 512 else 1024
-        with torch.cuda.device(tc.device):
+        with accel.device_ctx(tc.device):
             _pack_triu_row_kernel[(n,)](tc, out, N=n, BLOCK=blk, num_warps=4 if blk == 256 else 8)
         return out
     use_view = _use_cpu_triu_view(tc, n)
@@ -382,13 +383,13 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
     dst_dev = torch.device(device) if device is not None else packed.device
     if ni == 0:
         return torch.empty((0, 0), dtype=packed.dtype, device=dst_dev)
-    p = packed.detach().to(device=dst_dev, non_blocking=(dst_dev.type == "cuda")).contiguous()
+    p = packed.detach().to(device=dst_dev, non_blocking=accel.is_gpu_device(dst_dev)).contiguous()
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
-    if p.is_cuda and _TRITON_OK and triton_cuda_arch_ok(dst_dev) and ni >= 64 and p.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+    if accel.is_gpu_tensor(p) and _TRITON_OK and triton_cuda_arch_ok(dst_dev) and ni >= 64 and p.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
         tile = 32
         nt = (ni + tile - 1) // tile
-        with torch.cuda.device(dst_dev):
+        with accel.device_ctx(dst_dev):
             _unpack_triu_tile_kernel[(nt, nt)](p, out, N=ni, TILE=tile, num_warps=4)
         return out
     out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
@@ -419,7 +420,7 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
 def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bool = False) -> bool:
     """In-place ``acc [D, D] fp32 += X^T @ X`` via lower-triangle Triton kernel (sm_86 <= 64 KiB SMEM, 0 temp matrix)."""
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
-    if not (_TRITON_OK and X.is_cuda and triton_cuda_arch_ok(X.device) and acc.is_cuda and acc.device == X.device and acc.dtype == torch.float32 and X.ndim == 2):
+    if not (_TRITON_OK and accel.is_gpu_tensor(X) and triton_cuda_arch_ok(X.device) and accel.is_gpu_tensor(acc) and acc.device == X.device and acc.dtype == torch.float32 and X.ndim == 2):
         return False
     if X.dtype not in (torch.bfloat16, torch.float32):
         return False
@@ -441,7 +442,7 @@ def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bo
     num_tri = int(lut_r.numel())
     even_k = (N % BK == 0)
     even_d = (D % BM == 0) and (D % BN == 0)
-    with torch.cuda.device(X.device):
+    with accel.device_ctx(X.device):
         _syrk_add_sym_kernel[(num_tri,)](
             X, acc, lut_r, lut_c, N, D,
             X.stride(0), X.stride(1), acc.stride(0), acc.stride(1),
@@ -457,9 +458,9 @@ def syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
     """Fast ``acc [m, m] fp32 += X^T @ X`` (IEEE FP32 FMA for ``ieee``; BF16 TC for ``bf16``/``bf16_comp``)."""
     if X.shape[0] == 0:
         return
-    if sums == "ieee" or not X.is_cuda:
+    if sums == "ieee" or not accel.is_gpu_tensor(X):
         # True IEEE-754 FP32 FMA accumulation (0-bit exact to addmm_f32, avoids BF16 TC 8-term truncation).
-        if X.is_cuda and acc.is_cuda and acc.dtype == torch.float32:
+        if accel.is_gpu_tensor(X) and accel.is_gpu_tensor(acc) and acc.dtype == torch.float32:
             if X.dtype == torch.bfloat16 and _triton_syrk_add_inplace(acc, X, cast_f32=True):
                 return
             Xf = X if X.dtype == torch.float32 else X.float()
@@ -500,9 +501,9 @@ def gather_seq_sum(
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if (
         _TRITON_OK
-        and y.is_cuda
+        and accel.is_gpu_tensor(y)
         and triton_cuda_arch_ok(y.device)
-        and pos.is_cuda
+        and accel.is_gpu_tensor(pos)
         and y.device == pos.device
         and y.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
@@ -514,7 +515,7 @@ def gather_seq_sum(
         out = torch.empty((T, D), dtype=acc_dt, device=yc.device)
         blk_d = 256 if D >= 256 else 128
         grid = (T, (D + blk_d - 1) // blk_d)
-        with torch.cuda.device(yc.device):
+        with accel.device_ctx(yc.device):
             _gather_seq_sum_kernel[grid](
                 yc, pc, out, T, D,
                 yc.stride(0), yc.stride(1),
