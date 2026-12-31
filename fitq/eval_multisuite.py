@@ -29,6 +29,7 @@ import numpy as np
 import torch
 
 from fitq.convert.runner import available_host_ram_bytes
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runtime.subprocess_orch import spawn_stage, terminate_procs
 from fitq.eval_shards import (
@@ -1375,16 +1376,17 @@ def evaluate_suites(
             used_gpus = list(gpu_ids[:eff_shards])
             return _assemble_sharded_multisuite_report(
                 prepared_suites=prepared_suites, suite_pass_res=suite_pass_res, layers_eval=layers_eval_s,
-                orig_dir=orig_dir, quant_path=quant_path, dev_str=f"cuda:{','.join(used_gpus)}",
+                orig_dir=orig_dir, quant_path=quant_path,
+                dev_str=f"{'xpu' if accel.is_xpu_build() else 'cuda'}:{','.join(used_gpus)}",
                 dtype=dtype, activation=activation, sim_tp=sim_tp, preset_key=preset_key,
                 t0=t0, dump_flips=dump_flips, quiet=quiet, gpus=used_gpus,
             )
 
     # Single-device execution (ONE model load, ONE HxFile open, ONE _run_eval_passes layer walk)
     if gpu_ids:
-        if not torch.cuda.is_available():
+        if not accel.is_gpu_available():
             raise EvalError(
-                f"--gpus {gpus!r} requested CUDA execution, but torch.cuda.is_available() is False"
+                f"--gpus {gpus!r} requested GPU execution, but no CUDA or XPU accelerator is available"
             )
         dev_str = resolve_single_gpu_device(gpu_ids[0])
     else:

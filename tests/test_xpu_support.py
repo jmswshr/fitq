@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import types
 
 import pytest
@@ -496,6 +497,132 @@ def test_xpu_preflight_uses_icpx_and_sycl_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(sycl, "_icpx_path", lambda: None)
     with pytest.raises(RuntimeError, match="icpx"):
         fq_preflight.check_cuda_preflight(plan={"fitq_format": "2.0"}, selected_arch=None)
+
+
+def test_eval_ref_cache_xpu_compute_tag_handles_dict_capability(monkeypatch):
+    from fitq.eval_ref_cache import compute_ref_cache_key, device_compute_tag
+
+    monkeypatch.setattr(
+        torch.xpu, "get_device_capability",
+        lambda dev=None: {"architecture": 57891, "device_id": 0, "local_mem_size": 131072},
+    )
+    tag = device_compute_tag(torch.device("xpu:0"))
+    assert tag == "xpu:arch57891"
+
+    monkeypatch.setattr(torch.xpu, "get_device_capability", lambda dev=None: {"device_id": 1})
+    assert device_compute_tag(torch.device("xpu:0")) == "xpu"
+    monkeypatch.setattr(torch.xpu, "get_device_capability", lambda dev=None: (_ for _ in ()).throw(RuntimeError("no cap")))
+    assert device_compute_tag(torch.device("xpu:0")) == "xpu"
+
+    ids = torch.tensor([[1, 2, 3]], dtype=torch.int64)
+    mask = torch.tensor([[True, True, True]], dtype=torch.bool)
+    kw = dict(
+        model_fp="fp", dtype="bf16", trust_remote_code=False, ids=ids, score_mask=mask,
+        row_lens=[3], eff_bs=1, score_tokens_mode="all", scored_tokens=3,
+    )
+    k1, fp1 = compute_ref_cache_key(device_tag="xpu:arch57891", **kw)
+    k2, fp2 = compute_ref_cache_key(device_tag="xpu:arch12345", **kw)
+    assert k1 != k2
+    assert fp1["device_tag"] == "xpu:arch57891" and fp2["device_tag"] == "xpu:arch12345"
+
+
+def test_eval_shards_xpu_env_and_device_mapping(monkeypatch):
+    from fitq.eval_shards import (
+        _default_worker_device_and_env,
+        parse_eval_gpus,
+        resolve_single_gpu_device,
+    )
+    from fitq.eval_text import EvalError
+
+    _fake_xpu_build(monkeypatch, available=True)
+    assert resolve_single_gpu_device("2") == "xpu:2"
+    assert _default_worker_device_and_env("3") == (
+        "xpu:0",
+        {"ONEAPI_DEVICE_SELECTOR": "level_zero:3", "ZE_AFFINITY_MASK": ""},
+    )
+
+    monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:1,2")
+    assert resolve_single_gpu_device("1") == "xpu:0"
+    assert resolve_single_gpu_device("2") == "xpu:1"
+    assert parse_eval_gpus("auto") == ["1", "2"]
+    assert parse_eval_gpus("1") == ["2"]
+    assert parse_eval_gpus("1", device="xpu:1") == ["2"]
+    with pytest.raises(EvalError, match="Conflicting"):
+        parse_eval_gpus("1", device="xpu:0")
+
+    monkeypatch.delenv("ONEAPI_DEVICE_SELECTOR")
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,3")
+    assert resolve_single_gpu_device("2") == "xpu:0"
+    assert resolve_single_gpu_device("3") == "xpu:1"
+    assert parse_eval_gpus("auto") == ["2", "3"]
+
+    monkeypatch.delenv("ZE_AFFINITY_MASK")
+    monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "opencl:cpu")
+    with pytest.raises(EvalError, match="is empty"):
+        parse_eval_gpus("auto")
+
+
+def test_heal_multi_gpu_worker_env_xpu_and_cuda(monkeypatch):
+    from fitq.heal import multi_gpu as mg
+
+    assert mg._worker_gpu_env("2") == {
+        "CUDA_VISIBLE_DEVICES": "2",
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    }
+
+    _fake_xpu_build(monkeypatch, available=True)
+    env = mg._worker_gpu_env("2")
+    assert env == {"ONEAPI_DEVICE_SELECTOR": "level_zero:2", "ZE_AFFINITY_MASK": None}
+    assert "CUDA_VISIBLE_DEVICES" not in env
+
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "1")
+    monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:0")
+    mg._apply_worker_gpu_env(env)
+    assert os.environ["ONEAPI_DEVICE_SELECTOR"] == "level_zero:2"
+    assert "ZE_AFFINITY_MASK" not in os.environ
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "9")
+    mg._apply_worker_gpu_env({"CUDA_VISIBLE_DEVICES": "4"})
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "4"
+    mg._apply_worker_gpu_env({"CUDA_VISIBLE_DEVICES": None})
+    assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+
+def test_heal_kernels_libdevice_selection_prefers_backend_agnostic(monkeypatch):
+    from fitq.heal import kernels
+
+    assert kernels._LIBDEVICE_CANDIDATES == (
+        "triton.language.extra.libdevice",
+        "triton.language.extra.intel.libdevice",
+        "triton.language.extra.cuda.libdevice",
+    )
+    monkeypatch.setattr(kernels, "HAS_TRITON", True)
+
+    def _fake(name, *, with_rint=True):
+        mod = types.ModuleType(name)
+        if with_rint:
+            mod.rint = lambda x: x
+        return mod
+
+    agnostic, intel, cuda = kernels._LIBDEVICE_CANDIDATES
+    monkeypatch.setitem(sys.modules, agnostic, _fake(agnostic))
+    monkeypatch.setitem(sys.modules, intel, _fake(intel))
+    monkeypatch.setitem(sys.modules, cuda, _fake(cuda))
+    assert kernels._select_tl_libdevice() is sys.modules[agnostic]
+
+    monkeypatch.setitem(sys.modules, agnostic, _fake(agnostic, with_rint=False))
+    assert kernels._select_tl_libdevice() is sys.modules[intel]
+
+    monkeypatch.setitem(sys.modules, agnostic, None)
+    monkeypatch.setitem(sys.modules, intel, None)
+    assert kernels._select_tl_libdevice() is sys.modules[cuda]
+
+    monkeypatch.setitem(sys.modules, cuda, None)
+    assert kernels._select_tl_libdevice() is None
+
+    monkeypatch.setattr(kernels, "HAS_TRITON", False)
+    assert kernels._select_tl_libdevice() is None
 
 
 @pytest.mark.skipif(not XPU_AVAILABLE, reason="requires an Intel XPU device")

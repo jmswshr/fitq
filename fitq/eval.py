@@ -44,6 +44,7 @@ from fitq.convert.a8 import (
     quantize_activation_a8,
     rescale_a8_activation as _rescale_a8_activation,
 )
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runner import (
     LayerPrefetcher,
@@ -303,13 +304,13 @@ def _run_batched_layer(
                 yb = arch.run_layer(layer, layer_idx, xb, ib, app=app)
             else:
                 yb = arch.run_layer(layer, layer_idx, xb, ib)
-        except torch.cuda.OutOfMemoryError:
+        except accel.OOM_ERRORS:
             del xb
             if cur_bs > 1:
                 cur_bs = max(1, cur_bs // 2)
                 if on_bs_reduce is not None:
                     on_bs_reduce(cur_bs)
-                torch.cuda.empty_cache()
+                accel.empty_cache()
                 continue
             if store_dev.type != "cpu":
                 same_buf = out is h_buf
@@ -317,7 +318,7 @@ def _run_batched_layer(
                 if out is not None:
                     out = h_buf if same_buf else out.to("cpu")
                 store_dev = torch.device("cpu")
-                torch.cuda.empty_cache()
+                accel.empty_cache()
                 continue
             raise
         del xb
@@ -327,9 +328,9 @@ def _run_batched_layer(
             else:
                 try:
                     out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
-                except torch.cuda.OutOfMemoryError:
+                except accel.OOM_ERRORS:
                     store_dev = torch.device("cpu")
-                    torch.cuda.empty_cache()
+                    accel.empty_cache()
                     out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
         _write_hidden(arch, layer_idx, app, out[i:j, :b_len], yb, out is h_buf and batch_size == 1)
         del yb
@@ -820,7 +821,7 @@ def _run_eval_passes(
         if ps.get("spilled"):
             spill_store.drop(f"p{ps_idx}_orig")
             spill_store.drop(f"p{ps_idx}_quant")
-        if dev.type == "cuda":
+        if accel.is_gpu_device(dev):
             free_cuda_mem(dev)
 
     tensors_applied = a8_matrices = 0
@@ -861,7 +862,7 @@ def _run_eval_passes(
         arch_d = int(getattr(arch, "D", 0) or 0)
         est_w = arch_w or arch_d
         item_sz = int(torch.empty((), dtype=getattr(arch, "dtype", dt)).element_size())
-        if dev.type == "cuda":
+        if accel.is_gpu_device(dev):
             free_v = _free_vram_bytes(dev)
             pin_budget = (
                 max(0, min(int(free_v * 0.40), free_v - (24 << 30)))
@@ -940,19 +941,19 @@ def _run_eval_passes(
             n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
             n_streams = 2 if ps.get("needs_orig", True) else 1
             est_h_bytes = n_p * s_p * est_w * item_sz if est_w > 0 else 0
-            want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + n_streams * est_h_bytes <= pin_budget))
+            want_gpu = bool(accel.is_gpu_device(dev) and est_h_bytes > 0 and (pin_used + n_streams * est_h_bytes <= pin_budget))
             emb_dst: torch.device | str = dev if want_gpu else "cpu"
             try:
                 try:
                     _init_pass_embed(ps, ps_idx, emb_dst)
-                except torch.cuda.OutOfMemoryError:
+                except accel.OOM_ERRORS:
                     if not want_gpu:
                         raise
                     ps["orig_h"] = ps["quant_h"] = None
                     free_cuda_mem(dev)
                     emb_dst = "cpu"
                     _init_pass_embed(ps, ps_idx, "cpu")
-            except torch.cuda.OutOfMemoryError:
+            except accel.OOM_ERRORS:
                 if not ps["allow_oom"]:
                     raise
                 _drop_pass_oom(ps, ps_idx)
@@ -967,7 +968,7 @@ def _run_eval_passes(
             if release_untied_embed and hasattr(arch, "embed_w"):
                 arch.embed_w = None
 
-        if dev.type == "cuda":
+        if accel.is_gpu_device(dev):
             for ps in states:
                 if not ps["active"] or ps["spilled"]:
                     continue
@@ -1022,7 +1023,7 @@ def _run_eval_passes(
                         ps["orig_h"] = None
                     else:
                         ps["orig_h"] = h_out
-                except torch.cuda.OutOfMemoryError:
+                except accel.OOM_ERRORS:
                     h_in = None
                     if not ps["allow_oom"]:
                         raise
@@ -1050,7 +1051,7 @@ def _run_eval_passes(
                         ps["quant_h"] = None
                     else:
                         ps["quant_h"] = h_out
-                except torch.cuda.OutOfMemoryError:
+                except accel.OOM_ERRORS:
                     h_in = None
                     if not ps["allow_oom"]:
                         raise
@@ -1212,7 +1213,7 @@ def _run_eval_passes(
                 if flips_p is not None:
                     pass_out["flips"] = flips_p
                 results.append(pass_out)
-            except torch.cuda.OutOfMemoryError:
+            except accel.OOM_ERRORS:
                 if not ps["allow_oom"]:
                     raise
                 _drop_pass_oom(ps, ps_idx)
@@ -1238,7 +1239,7 @@ def _run_eval_passes(
             spill_stats_out["spilled_passes"] = sum(1 for ps in states if ps.get("spilled"))
         spill_store.close()
         del orig_head, quant_head, q_embed_w, embed_norm_overrides, final_overrides
-        if dev.type == "cuda":
+        if accel.is_gpu_device(dev):
             free_cuda_mem(dev)
 
 
@@ -1726,7 +1727,7 @@ def evaluate_checkpoint(
                 text_info_2=text_info_2,
                 orig_dir=orig_dir,
                 quant_path=quant_path,
-                dev_str=f"cuda:{','.join(used_gpus)}",
+                dev_str=f"{'xpu' if accel.is_xpu_build() else 'cuda'}:{','.join(used_gpus)}",
                 dtype=dtype,
                 activation=activation,
                 sim_tp=sim_tp,
@@ -1741,9 +1742,9 @@ def evaluate_checkpoint(
             )
 
     if gpu_ids:
-        if not torch.cuda.is_available():
+        if not accel.is_gpu_available():
             raise EvalError(
-                f"--gpus {gpus!r} requested CUDA execution, but torch.cuda.is_available() is False"
+                f"--gpus {gpus!r} requested GPU execution, but no CUDA or XPU accelerator is available"
             )
         dev_str = _resolve_single_gpu_device(gpu_ids[0])
     else:
@@ -1843,7 +1844,7 @@ def evaluate_checkpoint(
                         orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                         **_rp_extra,
                     )
-                except torch.cuda.OutOfMemoryError:
+                except accel.OOM_ERRORS:
                     free_cuda_mem(dev)
                     _warn(OOM_PASS2_WARNING)
                     r2 = None
@@ -1898,7 +1899,7 @@ def main(argv: list[str] | None = None) -> int:
             quant_path = resolve_weights_path(a.quant)
             if not quant_path.is_file():
                 raise EvalError(f"FITQ weights file not found: {quant_path}")
-            dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+            dev_str = accel.gpu_device_type() if a.device == "auto" else a.device
             dev = torch.device(dev_str)
             dt = torch.bfloat16 if a.dtype == "bf16" else torch.float32
             with torch.no_grad():

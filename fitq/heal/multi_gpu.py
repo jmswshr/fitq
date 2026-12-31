@@ -4,8 +4,9 @@
 
 Architecture:
   - Spawns ``N`` isolated worker processes (1 per GPU), each pinned to a single physical GPU via
-    ``CUDA_VISIBLE_DEVICES`` set *before* importing ``torch`` so direct GPU-to-GPU P2P and NCCL
-    are never invoked (safe on PLX switches and heterogeneous PCIe topologies).
+    the backend GPU-visibility env (``ONEAPI_DEVICE_SELECTOR`` on XPU) set *before* importing
+    ``torch`` so direct GPU-to-GPU P2P and NCCL are never invoked (safe on PLX switches and
+    heterogeneous PCIe topologies).
   - Shards BF16 TeacherCache extraction across all ``N`` GPUs (``N``x speedup).
   - Shards validation passes across all ``N`` GPUs (``N``x speedup).
   - Reduces tiny FP32 ``s_row`` gradients (14–128 MB) strictly in CPU shared memory in deterministic
@@ -62,6 +63,32 @@ def _row_ranges(n_total: int, world_size: int) -> list[tuple[int, int]]:
     return out
 
 
+def _worker_gpu_env(gpu_id: str) -> dict[str, str | None]:
+    """Env updates pinning a heal worker to ``gpu_id`` (``None`` values mean "remove the variable")."""
+    from fitq.convert.runtime.subprocess_orch import _on_xpu, gpu_env
+
+    env: dict[str, str | None] = dict(gpu_env(str(gpu_id)))
+    if _on_xpu():
+        # An inherited ZE_AFFINITY_MASK overrides ONEAPI_DEVICE_SELECTOR, and an empty mask does
+        # NOT hide GPUs on Level Zero, so remove it rather than setting it to "".
+        env["ZE_AFFINITY_MASK"] = None
+    else:
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if "HIP_VISIBLE_DEVICES" in env:
+            env["ROCR_VISIBLE_DEVICES"] = None
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    return env
+
+
+def _apply_worker_gpu_env(env: dict[str, str | None]) -> None:
+    """Apply ``_worker_gpu_env`` updates to the current process environment."""
+    for key, val in env.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+
+
 def _dp_worker_main(
     rank: int,
     world_size: int,
@@ -75,10 +102,12 @@ def _dp_worker_main(
     cfg_dict: dict[str, Any],
     barrier: Any,
     result_queue: Any,
+    worker_env: dict[str, str | None] | None = None,
 ) -> None:
-    """Isolated 1-GPU worker process. Sets ``CUDA_VISIBLE_DEVICES`` BEFORE importing ``torch``."""
-    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    """Isolated 1-GPU worker process. Pins the backend GPU visibility env BEFORE importing ``torch``."""
+    if worker_env is None:
+        worker_env = _worker_gpu_env(gpu_id)
+    _apply_worker_gpu_env(worker_env)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     shm_grads = None
@@ -93,6 +122,8 @@ def _dp_worker_main(
         import torch
 
         from fitq.convert.runtime.compat import disable_matmul_tf32
+        from fitq.convert.runtime import accel
+        from fitq.convert.runtime.subprocess_orch import gpu0_device
         from fitq.convert.shared_experts import cleanup_shared_experts_at, resolve_shared_experts_store
         from fitq.heal.engine import (
             Fitq2SRowHealer,
@@ -114,9 +145,9 @@ def _dp_worker_main(
         cfg = HealConfig(**cfg_dict)
         if cfg.trust_remote_code:
             os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
-        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        if dev.type == "cuda":
-            torch.cuda.set_device(dev)
+        dev = torch.device(gpu0_device() if accel.is_gpu_available() else "cpu")
+        if accel.is_gpu_device(dev):
+            accel.set_device(dev)
 
         # ------------------------------------------------------------------
         # Phase 1: Sharded TeacherCache extraction across all N GPUs
@@ -200,8 +231,8 @@ def _dp_worker_main(
                 del tcache_obj, ref_parts, ref_all
             barrier.wait()
             gc.collect()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            if accel.is_gpu_device(dev):
+                accel.empty_cache(dev)
 
         # Memory-mapped read-only load so N worker ranks share ONE physical copy of ref_final_act
         tcache = load_teacher_cache(tcache_p)
@@ -680,6 +711,7 @@ def heal_checkpoint_multi_gpu(
                 cfg_dict,
                 barrier,
                 result_q,
+                _worker_gpu_env(str(gid)),
             ),
             name=f"fitq-heal-r{r}",
         )

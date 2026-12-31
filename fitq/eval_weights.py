@@ -28,6 +28,7 @@ from fitq.convert.families._common import (
     DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES,
     DEFAULT_OFFLOAD_HEADROOM_BYTES,
 )
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 from fitq.convert.runner import (
     LayerSkipSpec,
@@ -78,7 +79,7 @@ def configure_eval_offload_budget(
         cur_mult = float(getattr(arch, "expert_vram_mult", 1.0) or 1.0)
         arch.expert_vram_mult = max(cur_mult, 2.0)
     total_vram: int | None = total_vram_override
-    if total_vram is None and dev.type == "cuda" and torch.cuda.is_available():
+    if total_vram is None and accel.is_gpu_device(dev):
         try:
             _, total_vram = _cap_mem_get_info(dev)
         except Exception:
@@ -116,9 +117,9 @@ def _a8_lo_extra_vram_bytes(
 ) -> int:
     """Extra GPU VRAM required to allocate BF16 ``hi/lo`` split buffers on currently GPU-resident experts."""
     total = 0
-    if want_gu_lo and p_gu.device.type == "cuda":
+    if want_gu_lo and accel.is_gpu_device(p_gu.device):
         total += int(p_gu.numel()) * 2
-    if want_dn_lo and p_dn.device.type == "cuda":
+    if want_dn_lo and accel.is_gpu_device(p_dn.device):
         total += int(p_dn.numel()) * 2
     return total
 
@@ -131,7 +132,7 @@ def _free_vram_for_eval_offload(arch, dev: torch.device) -> int | None:
                 return int(v)
         except Exception:
             pass
-    if dev.type == "cuda" and torch.cuda.is_available():
+    if accel.is_gpu_device(dev):
         try:
             free_b, _ = _cap_mem_get_info(dev)
             return int(free_b)
@@ -166,8 +167,8 @@ def _maybe_offload_experts_before_a8_lo(
     if free_v is None or (extra_lo + headroom <= free_v):
         return False
     gc.collect()
-    if p_gu.device.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(p_gu.device):
+        accel.empty_cache(p_gu.device)
     free_v = _free_vram_for_eval_offload(arch, p_gu.device)
     if free_v is None or (extra_lo + headroom <= free_v):
         return False
@@ -184,7 +185,7 @@ def _maybe_offload_experts_before_a8_lo(
         raw_chunk = max(1, min(E, budget // per_exp_bytes))
         chunk_size = (raw_chunk // 16) * 16 if (raw_chunk >= 16 and raw_chunk < E) else raw_chunk
 
-    was_cuda = p_gu.device.type == "cuda" or p_dn.device.type == "cuda"
+    was_cuda = accel.is_gpu_device(p_gu.device) or accel.is_gpu_device(p_dn.device)
     full_replace = num_quant_experts == int(gu_shape[0]) and num_quant_experts == int(dn_shape[0])
     if full_replace:
         # Release GPU weights immediately with zero host copy; SharedExpertStore or the CPU branch below fills them.
@@ -193,8 +194,8 @@ def _maybe_offload_experts_before_a8_lo(
     else:
         p_gu.data = p_gu.data.detach().cpu().contiguous()
         p_dn.data = p_dn.data.detach().cpu().contiguous()
-    if was_cuda and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if was_cuda:
+        accel.empty_cache(p_gu.device)
     if hasattr(arch, "_mark_offloaded_experts"):
         arch._mark_offloaded_experts(ex_mod, int(chunk_size))
     else:
@@ -231,10 +232,10 @@ def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
         return unrotate_weight(Wr, U_id, V)
     try:
         Wr = hx.rotated(tname, device=hx.device)
-    except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-        if hx.device.type != "cuda" or "out of memory" not in str(exc).lower():
+    except accel.OOM_ERRORS + (RuntimeError,) as exc:
+        if not accel.is_gpu_device(hx.device) or "out of memory" not in str(exc).lower():
             raise
-        torch.cuda.empty_cache()
+        accel.empty_cache(hx.device)
         Wr = hx.rotated(tname)
     out = torch.empty(N, K, dtype=torch.float32, device=hx.device)
     step = max(ROW_CHUNK, int(e["rot_out"]))
@@ -254,14 +255,14 @@ def _packed_decode_chunk_size(
     free_vram_override: int | None = None,
 ) -> int:
     """VRAM-safe expert batch size for GPU-batched packed decode + FP64 unrotation."""
-    if decode_dev.type != "cuda":
+    if not accel.is_gpu_device(decode_dev):
         return 1
     free_v = 0
     if free_vram_override is not None:
         free_v = max(0, int(free_vram_override))
     else:
         try:
-            free_v = int(torch.cuda.mem_get_info(decode_dev)[0])
+            free_v = int(accel.mem_get_info(decode_dev)[0])
         except Exception:
             free_v = 8 << 30
     cap_b = (1024 << 20) if free_v >= (32 << 30) else (512 << 20)
@@ -631,7 +632,7 @@ def _apply_hx_layer(
         # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) and GPU packed decoding on the execution device!
         raw_exec_dev = getattr(arch, "dev", None)
         exec_dev = torch.device(raw_exec_dev) if raw_exec_dev is not None else gu_dev
-        decode_dev = exec_dev if exec_dev.type == "cuda" else gu_dev
+        decode_dev = exec_dev if accel.is_gpu_device(exec_dev) else gu_dev
         u_gu_list: list[RHT | None] = [None] * E
         u_dn_list: list[RHT | None] = [None] * E
         u_cache: dict[tuple[str, int, str], RHT] = {}
@@ -748,7 +749,7 @@ def _apply_hx_layer(
                     tn = ex_map[e][kind]
                     ent = hx.entry(tn)
                     N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
-                    if decode_dev.type == "cuda" and ent["kind"] == "packed" and N_e * K_e <= ROW_CHUNK_ABOVE:
+                    if accel.is_gpu_device(decode_dev) and ent["kind"] == "packed" and N_e * K_e <= ROW_CHUNK_ABOVE:
                         _, _, _, V_e, centre_e = hx.code_params(ent)
                         gkey = (
                             str(ent["code"]), N_e, K_e, int(V_e), float(centre_e), float(ent["unit"]),
@@ -983,13 +984,13 @@ def _hidden_buffer(n, width, sample, device, lengths):
 
 def _superbatch_vram_budget_bytes(dev: torch.device, *, free_vram_override: int | None = None) -> int:
     """VRAM budget for super-batched offloaded-MoE eval (keeps inputs + FP32 outputs safely bounded)."""
-    if dev.type != "cuda":
+    if not accel.is_gpu_device(dev):
         return 256 << 20
     if free_vram_override is not None:
         free_v = max(0, int(free_vram_override))
     else:
         try:
-            free_v = int(torch.cuda.mem_get_info(dev)[0])
+            free_v = int(accel.mem_get_info(dev)[0])
         except Exception:
             free_v = 8 << 30
     if free_v >= (32 << 30):
@@ -1006,11 +1007,11 @@ def _eval_batch_calls_with_oom_split(
     """Run ``batch_fn(ex_mod, calls, dev=dev)``, recursively halving on CUDA OOM down to single-call safety."""
     try:
         return batch_fn(ex_mod, calls, dev=dev)
-    except torch.cuda.OutOfMemoryError:
+    except accel.OOM_ERRORS:
         if len(calls) <= 1:
             raise
     # Drop the failed frame and its prepared buffers before allocating either half.
-    torch.cuda.empty_cache()
+    accel.empty_cache(dev)
     mid = len(calls) // 2
     return (_eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[:mid], dev)
             + _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[mid:], dev))
@@ -1048,7 +1049,7 @@ def run_offloaded_moe_superbatched_layer(
     exec_dev = torch.device(arch.dev)
     is_offloaded = bool(
         ex_mod.gate_up_proj.device.type == "cpu"
-        and (exec_dev.type == "cuda" or env_flag in ("1", "on", "true", "yes"))
+        and (accel.is_gpu_device(exec_dev) or env_flag in ("1", "on", "true", "yes"))
     )
     if not is_offloaded:
         return None
@@ -1136,9 +1137,9 @@ def run_offloaded_moe_superbatched_layer(
                     else:
                         try:
                             out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
-                        except torch.cuda.OutOfMemoryError:
+                        except accel.OOM_ERRORS:
                             store_dev = torch.device("cpu")
-                            torch.cuda.empty_cache()
+                            accel.empty_cache()
                             out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
                 _write_hidden(arch, layer_idx, app, out[r0:r1, :b_len], yb, out is h_buf and batch_size == 1)
                 del yb
@@ -1617,7 +1618,7 @@ def _plain_head(hx, name, n, k):
     scales = hx._s_row(name).to(hx.device)
     out = torch.empty(n, k, device=hx.device, dtype=torch.float32)
     budget = 16 << 20
-    if out.is_cuda:
+    if accel.is_gpu_tensor(out):
         budget = min(budget, mem_get_info(out.device)[0] // 8)
     step = max(1, min(ROW_CHUNK, budget // k))
     for a in range(0, n, step):
@@ -1639,14 +1640,14 @@ def _teacher_head(arch, teacher, quant, chunk, *, available=None):
             or teacher.untyped_storage().data_ptr() == quant.untyped_storage().data_ptr()):
         return teacher
     if available is None:
-        if not teacher.is_cuda:
+        if not accel.is_gpu_tensor(teacher):
             return teacher
         available = mem_get_info(teacher.device)[0]
     if available < 2*teacher.nbytes + chunk*teacher.shape[0]*48 + (2 << 30):
         return teacher
     try:
         return teacher.float()
-    except torch.cuda.OutOfMemoryError:
+    except accel.OOM_ERRORS:
         return teacher
 
 

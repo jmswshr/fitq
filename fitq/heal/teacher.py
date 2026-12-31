@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.families import load_arch
 from fitq.convert.runner import arch_schedule_info, run_app
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mem_get_info
 from fitq.convert.shared_experts import attach_peer_shared_experts, estimate_layer_expert_bytes
 from fitq.eval import _load_eval_tokens
@@ -635,7 +636,7 @@ def _configure_teacher_expert_offload(arch: Any, device: torch.device, *, teache
     48-64 GiB GPUs to keep ~25 GiB MoE experts resident instead of thrashing CPU RAM/disk offload.
     """
     arch.expert_taps_alloc = False
-    if device.type != "cuda" or not getattr(arch, "moe", False):
+    if not accel.is_gpu_device(device) or not getattr(arch, "moe", False):
         return
     ex_b = estimate_layer_expert_bytes(arch)
     if ex_b <= 0:
@@ -667,9 +668,9 @@ def compute_teacher_ref_activations_shard(
 ) -> tuple[torch.Tensor, dict[int, torch.Tensor], dict[str, Any]]:
     """Run one streaming BF16 teacher pass on a row shard returning ``(ref_final_act, {}, stats)``."""
     t0 = time.time()
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
-        torch.cuda.reset_peak_memory_stats(device)
+    if accel.is_gpu_device(device):
+        accel.set_device(device)
+        accel.reset_peak_memory_stats(device)
     N_all, S = int(ids_shard.shape[0]), int(ids_shard.shape[1])
     pred_len = S - 1
 
@@ -698,8 +699,8 @@ def compute_teacher_ref_activations_shard(
     h_buf = torch.cat(h_chunks, dim=0).contiguous()
     del h_chunks
     arch.embed_w = arch.embed_w.cpu()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(device):
+        accel.empty_cache(device)
 
     sched_info = arch_schedule_info(arch)
     n_apps = len(sched_info.sched)
@@ -720,8 +721,8 @@ def compute_teacher_ref_activations_shard(
                     h_buf[r0:r1].copy_(yb.cpu())
                     del xb, yb
             del layer
-            if device.type == "cuda" and getattr(arch, "moe", False):
-                torch.cuda.empty_cache()
+            if accel.is_gpu_device(device) and getattr(arch, "moe", False):
+                accel.empty_cache(device)
             if (app_idx + 1) % 16 == 0 or app_idx == n_apps - 1:
                 print(
                     f"  [TeacherCache {rank_label}] L{l:02d} ({app_idx + 1}/{n_apps}) ({N_all} rows) elapsed={time.time() - t0:.1f}s",
@@ -743,14 +744,14 @@ def compute_teacher_ref_activations_shard(
     del ref_parts
 
     peak_vram = (
-        round(torch.cuda.max_memory_allocated(device) / float(1 << 30), 3)
-        if device.type == "cuda"
+        round(accel.max_memory_allocated(device) / float(1 << 30), 3)
+        if accel.is_gpu_device(device)
         else 0.0
     )
     del arch
     gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(device):
+        accel.empty_cache(device)
     return ref_shard, ple_emb, {
         "n_layers": n_layers,
         "D": D,
@@ -1258,7 +1259,6 @@ def compute_exact_streaming_val_b0(
         del orig_head, q_hi, q_lo
     del arch
     gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(device):
+        accel.empty_cache(device)
     return {"overall_kl": round(kl_sum / max(1, n_tok), 6), "n_tokens": n_tok, "elapsed_s": round(time.time() - t0, 2)}
-

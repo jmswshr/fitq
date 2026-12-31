@@ -36,6 +36,7 @@ import zipfile
 import numpy as np
 import torch
 
+from fitq.convert.runtime import accel
 from fitq.eval_text import EvalError
 
 REF_CACHE_SCHEMA_VERSION = "fitq-eval-ref-cache/1"
@@ -118,10 +119,23 @@ def device_compute_tag(dev: torch.device) -> str:
     """Compute-backend tag isolating CPU/MPS/GPU-arch rounding while sharing identical GPUs."""
     if dev.type == "cuda":
         try:
-            major, minor = torch.cuda.get_device_capability(dev)
+            major, minor = accel.gpu_mod(dev).get_device_capability(dev)
             return f"cuda:sm{int(major)}{int(minor)}"
         except Exception:
             return "cuda"
+    if dev.type == "xpu":
+        # torch.xpu.get_device_capability() returns a dict (never a (major, minor) tuple).
+        try:
+            cap = accel.gpu_mod(dev).get_device_capability(dev)
+        except Exception:
+            return "xpu"
+        if isinstance(cap, dict):
+            arch = cap.get("architecture")
+            if arch is not None:
+                return f"xpu:arch{int(arch)}"
+        elif isinstance(cap, (tuple, list)) and len(cap) >= 2:
+            return f"xpu:arch{int(cap[0])}{int(cap[1])}"
+        return "xpu"
     return str(dev.type)
 
 

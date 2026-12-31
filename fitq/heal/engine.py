@@ -31,7 +31,9 @@ import torch.utils.checkpoint as ckpt_utils
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.families import load_arch
 from fitq.convert.runner import arch_schedule_info, available_host_ram_bytes
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import disable_matmul_tf32, is_unified_memory_device, mem_get_info
+from fitq.convert.runtime.subprocess_orch import gpu0_device
 from fitq.eval_weights import (
     HxTableRowCache,
     _collect_hx_embed_norm_overrides,
@@ -224,9 +226,9 @@ def plan_vram_config(
     I_moe = int(tc.get("moe_intermediate_size") or 512)
     vocab = int(tc.get("vocab_size") or 151936)
 
-    if device.type == "cuda":
+    if accel.is_gpu_device(device):
         gc.collect()
-        torch.cuda.empty_cache()
+        accel.empty_cache(device)
         free_b, total_b = mem_get_info(device)
         is_unified = bool(is_unified_memory_device(device))
     else:
@@ -249,7 +251,7 @@ def plan_vram_config(
     else:
         # Priority: (1) resident when GPU VRAM comfortably fits, (2) offload ONLY on discrete GPUs when
         # shared q_bytes <= 40% available host RAM, (3) stream (on-the-fly mmap decode, 0 unpacked q_u8).
-        if device.type == "cuda":
+        if accel.is_gpu_device(device):
             if free_b >= need_resident_b:
                 weight_mode = "resident"
             elif (not is_unified) and (q_bytes <= offload_host_budget_b):
@@ -264,7 +266,7 @@ def plan_vram_config(
     # Only pin CPU offload_q on single-GPU discrete hosts with generous RAM headroom (never pin on unified or multi-GPU shared mmap).
     pin_offload_q = bool(
         offload_q
-        and (device.type == "cuda")
+        and accel.is_gpu_device(device)
         and (not is_unified)
         and (eff_world <= 1)
         and (q_bytes <= int(0.25 * host_avail_b))
@@ -282,7 +284,7 @@ def plan_vram_config(
         micro_bs = max(1, min(int(cfg.micro_bs), int(local_batch_rows))) if cfg.micro_bs is not None else 1
         if cfg.eval_bs is not None:
             eval_bs = max(1, int(cfg.eval_bs))
-        elif stream_packed and device.type == "cuda":
+        elif stream_packed and accel.is_gpu_device(device):
             # Inference-only eval_val only holds one active layer's activations + streaming chunk;
             # batching eval rows cuts full-model disk streaming passes proportionally on high-VRAM GPUs.
             per_eval_row_b = max(1 << 30, int(act_per_layer_per_row * 2))
@@ -432,9 +434,9 @@ class Fitq2SRowHealer:
             and os.environ.get("FITQ_HEAL_DROP_READ_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
         )
         self._touched_stream_layers: set[int] = set()
-        if device.type == "cuda":
-            torch.cuda.set_device(device)
-            torch.cuda.reset_peak_memory_stats(device)
+        if accel.is_gpu_device(device):
+            accel.set_device(device)
+            accel.reset_peak_memory_stats(device)
 
         self.arch = load_arch(orig_dir, device=device, dtype=self.dtype)
         self._sched_info = arch_schedule_info(self.arch)
@@ -444,8 +446,8 @@ class Fitq2SRowHealer:
         self.has_hc = hasattr(self.arch, "hc")
         self.hc = int(getattr(self.arch, "hc", 1))
         self.arch.embed_w = self.arch.embed_w.cpu()
-        if (self.offload_q or self.stream_packed) and device.type == "cuda":
-            torch.cuda.empty_cache()
+        if (self.offload_q or self.stream_packed) and accel.is_gpu_device(device):
+            accel.empty_cache(device)
         self.ckpt_mask = list(ckpt_mask or ())
         pad = bool(self.ckpt_mask[-1]) if self.ckpt_mask else True
         self.ckpt_mask += [pad] * (self.n_layers - len(self.ckpt_mask))   # the plan ends at the last layer with tensors
@@ -656,9 +658,9 @@ class Fitq2SRowHealer:
                 layer.eval()
                 self.layers.append(layer)
                 del params, modules, shared_dense_q
-                if l in hx._experts and device.type == "cuda":
+                if l in hx._experts and accel.is_gpu_device(device):
                     gc.collect()
-                    torch.cuda.empty_cache()
+                    accel.empty_cache(device)
 
             for mod, pname, val in _collect_hx_final_overrides(self.arch, hx):
                 sub = mod
@@ -677,8 +679,8 @@ class Fitq2SRowHealer:
             low_vram_heads = self.offload_q or self.stream_packed
             head_dev = torch.device("cpu") if low_vram_heads else device
             self.orig_head = self.arch.head_weight().to(device=head_dev, dtype=self.dtype).contiguous()
-            if low_vram_heads and device.type == "cuda":
-                torch.cuda.empty_cache()
+            if low_vram_heads and accel.is_gpu_device(device):
+                accel.empty_cache(device)
             is_tied = bool(getattr(self.arch, "tied", False))
             head_tn = lin_names.get((-1, "lm_head"))
             if head_tn is None and hasattr(self.arch, "st") and self.arch.st.head_name in hx.tensors:
@@ -690,7 +692,7 @@ class Fitq2SRowHealer:
 
             if head_tn is not None:
                 self.head_u = _input_rht(hx, head_tn, device)
-                if low_vram_heads and device.type == "cuda":
+                if low_vram_heads and accel.is_gpu_device(device):
                     # Decode large lm_head on CPU to avoid a multi-GiB FP32/FP64 unrotate spike on tight GPUs.
                     with HxFile(quant_path, device="cpu") as hx_head:
                         if self.head_u is not None:
@@ -723,16 +725,16 @@ class Fitq2SRowHealer:
                 self.close()
 
         gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        if accel.is_gpu_device(device):
+            accel.empty_cache(device)
         self.load_elapsed_s = round(time.time() - t0, 2)
         self.n_srow_params = sum(m.delta.numel() for m in self.dense_packed.values()) + sum(
             int(ex.delta_gu.numel() + ex.delta_dn.numel()) for ex in self.expert_mods
         )
         if not quiet:
             vram_now = (
-                torch.cuda.memory_allocated(device) / float(1 << 30)
-                if device.type == "cuda"
+                accel.memory_allocated(device) / float(1 << 30)
+                if accel.is_gpu_device(device)
                 else 0.0
             )
             n_ckpt = sum(1 for c in self.ckpt_mask if c)
@@ -1275,8 +1277,8 @@ def train_srow_healing(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Unified 1-GPU / Multi-GPU FP32 ``s_row`` training loop with smart early-stop and fast alpha sweep."""
     t0 = time.time()
-    if healer.device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(healer.device)
+    if accel.is_gpu_device(healer.device):
+        accel.reset_peak_memory_stats(healer.device)
     healer.reset_to_b0()
     ps = healer.srow_parameters()
     opt = torch.optim.AdamW(ps, lr=cfg.lr_max, weight_decay=cfg.weight_decay)
@@ -1595,14 +1597,14 @@ def train_srow_healing(
     final_snap = healer.snapshot_state()
     elapsed_s = round(time.time() - t0, 2)
     peak_vram = (
-        round(torch.cuda.max_memory_allocated(healer.device) / float(1 << 30), 3)
-        if healer.device.type == "cuda"
+        round(accel.max_memory_allocated(healer.device) / float(1 << 30), 3)
+        if accel.is_gpu_device(healer.device)
         else 0.0
     )
     del opt
     gc.collect()
-    if healer.device.type == "cuda":
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(healer.device):
+        accel.empty_cache(healer.device)
 
     summary = {
         "steps_run": steps_run,
@@ -1677,7 +1679,7 @@ def heal_checkpoint(
 
     # Single-GPU (or CPU) path
     if device == "auto":
-        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        dev = torch.device(gpu0_device() if accel.is_gpu_available() else "cpu")
     else:
         dev = torch.device(device)
 
@@ -1776,8 +1778,8 @@ def heal_checkpoint(
         healer.close()
     del healer
     gc.collect()
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
+    if accel.is_gpu_device(dev):
+        accel.empty_cache(dev)
 
     patch_rcpt = None
     if out_dir is not None or in_place:

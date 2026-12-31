@@ -29,6 +29,10 @@ import torch
 
 from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runtime.subprocess_orch import (
+    _on_xpu,
+    gpu0_device,
+    gpu_env,
+    logical_gpu_device,
     parse_gpus as _orch_parse_gpus,
     spawn_stage,
     terminate_procs,
@@ -161,15 +165,8 @@ def arch_has_history(arch) -> bool:
 
 
 def resolve_single_gpu_device(gpu_id: str) -> str:
-    """Map a parsed GPU identifier to its in-process PyTorch logical ``cuda:<idx>`` device."""
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None:
-        visible = list(dict.fromkeys(t.strip() for t in cvd.split(",") if t.strip()))
-        if gpu_id in visible:
-            return f"cuda:{visible.index(gpu_id)}"
-    if str(gpu_id).isdigit():
-        return f"cuda:{int(gpu_id)}"
-    return "cuda:0"
+    """Map a parsed GPU identifier to its in-process PyTorch logical device (``xpu:<idx>`` on XPU)."""
+    return logical_gpu_device(gpu_id)
 
 
 def parse_eval_gpus(gpus: str | None, *, device: str = "auto") -> list[str]:
@@ -183,7 +180,11 @@ def parse_eval_gpus(gpus: str | None, *, device: str = "auto") -> list[str]:
         )
 
     dev_norm = str(device).strip().lower()
-    if dev_norm == "cpu" or (dev_norm not in ("auto", "cuda") and not dev_norm.startswith("cuda:")):
+    if dev_norm == "cpu" or (
+        dev_norm not in ("auto", "cuda", "xpu")
+        and not dev_norm.startswith("cuda:")
+        and not dev_norm.startswith("xpu:")
+    ):
         raise EvalError(
             f"Cannot combine --gpus {gpus!r} with --device {device!r}; omit --gpus to run on {device!r}."
         )
@@ -194,7 +195,7 @@ def parse_eval_gpus(gpus: str | None, *, device: str = "auto") -> list[str]:
             f"--gpus {gpus!r}: expected 'auto' or comma-separated non-negative GPU IDs (e.g. 0,1)"
         )
 
-    if dev_norm.startswith("cuda:"):
+    if dev_norm.startswith("cuda:") or dev_norm.startswith("xpu:"):
         idx_part = dev_norm.split(":", 1)[1].strip()
         if not idx_part.isdigit():
             raise EvalError(f"Invalid --device {device!r}")
@@ -204,7 +205,8 @@ def parse_eval_gpus(gpus: str | None, *, device: str = "auto") -> list[str]:
                 "use --device auto or --device cuda."
             )
         mapped_dev = resolve_single_gpu_device(gpu_ids[0])
-        if mapped_dev != f"cuda:{int(idx_part)}":
+        mapped_idx = mapped_dev.split(":", 1)[1] if ":" in mapped_dev else mapped_dev
+        if mapped_idx != str(int(idx_part)):
             raise EvalError(
                 f"Conflicting --gpus {gpus!r} (resolves to {mapped_dev}) and --device {device!r}."
             )
@@ -911,7 +913,10 @@ def merge_shard_payloads(
 
 
 def _default_worker_device_and_env(gpu_id: str) -> tuple[str, dict[str, str]]:
-    return "cuda:0", {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(gpu_id)}
+    env = gpu_env(gpu_id)
+    if not _on_xpu():
+        env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", **env}
+    return gpu0_device(), env
 
 
 def save_shard_plan(
@@ -1464,4 +1469,3 @@ def run_eval_shard_worker(
     }
     save_shard_payload(shard_out, shard_meta, all_arrays)
     return shard_out
-

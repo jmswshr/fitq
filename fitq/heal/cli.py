@@ -11,7 +11,10 @@ import shutil
 import sys
 from typing import Any
 
-from fitq.convert.runtime.subprocess_orch import parse_gpus as _orch_parse_gpus
+from fitq.convert.runtime.subprocess_orch import (
+    logical_gpu_device,
+    parse_gpus as _orch_parse_gpus,
+)
 
 
 def build_heal_stage_argv(
@@ -81,7 +84,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
 
     g_adv = p.add_argument_group("Advanced")
-    g_adv.add_argument("--device", default="auto", help=H("Single-device override when not multi-GPU (auto, cuda:0, cpu)"))
+    g_adv.add_argument("--device", default="auto", help=H("Single-device override when not multi-GPU (auto, cuda:0, xpu:0, cpu)"))
     g_adv.add_argument("--steps", type=int, default=60, help=H("Optimization steps (default: 60)"))
     g_adv.add_argument("--batch-rows", type=int, default=4, help=H("Global batch rows per step across all GPUs (default: 4)"))
     g_adv.add_argument("--lr", "--lr-max", dest="lr_max", type=float, default=6e-4, help=H("Peak AdamW learning rate (default: 6e-4)"))
@@ -149,15 +152,7 @@ def _resolve_gpus(gpus_arg: str | None, device_arg: str) -> list[str]:
 def _single_gpu_device(gpus: list[str], device_arg: str) -> str:
     if device_arg != "auto" or len(gpus) != 1:
         return device_arg
-    gid = str(gpus[0])
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None:
-        toks = [t.strip() for t in cvd.split(",") if t.strip()]
-        if gid in toks:
-            return f"cuda:{toks.index(gid)}"
-    if gid.isdigit():
-        return f"cuda:{gid}"
-    return "cuda:0"
+    return logical_gpu_device(str(gpus[0]))
 
 
 def main(argv: list[str] | None = None) -> int:

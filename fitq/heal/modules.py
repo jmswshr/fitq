@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.runtime import accel
 from fitq.format.container import HxFile
 from fitq.format.hadamard import RHT
 from fitq.format.header import (
@@ -105,7 +106,7 @@ class Fitq2PackedLinear(nn.Module):
             else:
                 q = hx.qvalues(tensor_name, device=device).to(torch.uint8).contiguous()
                 q_cpu = q.to("cpu", non_blocking=False)
-                if device.type == "cuda" and pin_offload_q:
+                if accel.is_gpu_device(device) and pin_offload_q:
                     q_cpu = q_cpu.pin_memory()
                 del q
                 self._q_u8_cpu = q_cpu
@@ -391,8 +392,8 @@ class GroupedFitq2PackedExperts(nn.Module):
             q_u8_gu = torch.empty((E, N_gu, K_gu), dtype=torch.uint8, device="cpu")
             q_u8_dn = torch.empty((E, N_dn, K_dn), dtype=torch.uint8, device="cpu")
             _populate_q_u8(q_u8_gu, q_u8_dn)
-            self._q_u8_gu_cpu = q_u8_gu.pin_memory() if (device.type == "cuda" and pin_offload_q) else q_u8_gu
-            self._q_u8_dn_cpu = q_u8_dn.pin_memory() if (device.type == "cuda" and pin_offload_q) else q_u8_dn
+            self._q_u8_gu_cpu = q_u8_gu.pin_memory() if (accel.is_gpu_device(device) and pin_offload_q) else q_u8_gu
+            self._q_u8_dn_cpu = q_u8_dn.pin_memory() if (accel.is_gpu_device(device) and pin_offload_q) else q_u8_dn
             self.q_u8_gu = None
             self.q_u8_dn = None
         else:

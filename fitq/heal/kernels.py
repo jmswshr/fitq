@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 
 from fitq.convert.a8 import _resolve_a8_block_size
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import mm_f32
 from fitq.format.hadamard import RHT, hadamard_matrix
 from fitq.format.header import split_streams_to_states, streams_to_states, untile
@@ -36,19 +37,38 @@ DEFAULT_STREAM_EXPERT_CHUNK_BYTES: int = 2 << 30
 try:
     import triton
     import triton.language as tl
-    try:
-        from triton.language.extra.cuda import libdevice as _tl_libdevice
-    except Exception:
-        try:
-            from triton.language.extra import libdevice as _tl_libdevice
-        except Exception:
-            _tl_libdevice = None
     HAS_TRITON = True
 except Exception:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
-    _tl_libdevice = None
     HAS_TRITON = False
+
+# Backend-agnostic libdevice first (CUDA-only last): triton_xpu 3.9.1 ships
+# ``triton.language.extra.libdevice`` / ``triton.language.extra.intel.libdevice`` with ``rint``.
+_LIBDEVICE_CANDIDATES: tuple[str, ...] = (
+    "triton.language.extra.libdevice",
+    "triton.language.extra.intel.libdevice",
+    "triton.language.extra.cuda.libdevice",
+)
+
+
+def _select_tl_libdevice() -> Any:
+    """Return the preferred Triton libdevice module exposing ``rint``, or ``None``."""
+    if not HAS_TRITON:
+        return None
+    import importlib
+
+    for mod_name in _LIBDEVICE_CANDIDATES:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        if mod is not None and hasattr(mod, "rint"):
+            return mod
+    return None
+
+
+_tl_libdevice: Any = _select_tl_libdevice() if HAS_TRITON else None
 
 _A8_STE_MEMO = threading.local()
 
@@ -59,7 +79,7 @@ def clear_a8_ste_memo() -> None:
 
 
 # =============================================================================
-# 1. Fused Triton Kernels (always launched under ``with torch.cuda.device(...)``)
+# 1. Fused Triton Kernels (always launched under ``with accel.device_ctx(...)``)
 # =============================================================================
 if HAS_TRITON:
 
@@ -133,13 +153,13 @@ if HAS_TRITON:
 def u8_to_bf16_dequant(q_u8: torch.Tensor, centre: float, unit: float) -> torch.Tensor:
     """Fast single-pass ``((q_u8.float() - centre) * unit).bfloat16()``."""
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
-    if HAS_TRITON and q_u8.is_cuda and triton_cuda_arch_ok(q_u8.device) and q_u8.is_contiguous():
+    if HAS_TRITON and accel.is_gpu_tensor(q_u8) and triton_cuda_arch_ok(q_u8.device) and q_u8.is_contiguous():
         out = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
         n = int(q_u8.numel())
         if n > 0:
             BLOCK = 4096
             grid = ((n + BLOCK - 1) // BLOCK,)
-            with torch.cuda.device(q_u8.device):
+            with accel.device_ctx(q_u8.device):
                 _u8_to_bf16_kernel[grid](q_u8, out, n, float(centre), float(unit), BLOCK_SIZE=BLOCK, num_warps=8)
         return out
     return ((q_u8.to(torch.float32) - float(centre)) * float(unit)).to(torch.bfloat16)
@@ -150,7 +170,7 @@ def u8_to_bf16_dequant_batched(
 ) -> torch.Tensor:
     """Single-launch 3D batched ``[E, N, K] uint8 -> bf16`` with per-expert ``centre/unit``."""
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
-    if HAS_TRITON and q_u8.is_cuda and triton_cuda_arch_ok(q_u8.device) and q_u8.is_contiguous():
+    if HAS_TRITON and accel.is_gpu_tensor(q_u8) and triton_cuda_arch_ok(q_u8.device) and q_u8.is_contiguous():
         E = int(q_u8.shape[0])
         n_per_e = int(q_u8.numel() // max(1, E))
         out = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
@@ -159,7 +179,7 @@ def u8_to_bf16_dequant_batched(
             u_flat = unit.reshape(E).contiguous()
             BLOCK = 4096
             grid = (E, (n_per_e + BLOCK - 1) // BLOCK)
-            with torch.cuda.device(q_u8.device):
+            with accel.device_ctx(q_u8.device):
                 _u8_to_bf16_batched_kernel[grid](
                     q_u8, c_flat, u_flat, out, n_per_e, n_per_e, BLOCK_SIZE=BLOCK, num_warps=8
                 )
@@ -180,7 +200,7 @@ def a8_block_quantize_rescale(
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if (
         HAS_TRITON
-        and x_rot.is_cuda
+        and accel.is_gpu_tensor(x_rot)
         and triton_cuda_arch_ok(x_rot.device)
         and blk_k > 0
         and (blk_k & (blk_k - 1)) == 0
@@ -201,7 +221,7 @@ def a8_block_quantize_rescale(
                 rows_per = 1
                 warps = 8
             grid = ((n_blocks + rows_per - 1) // rows_per,)
-            with torch.cuda.device(x_c.device):
+            with accel.device_ctx(x_c.device):
                 _a8_block_quant_rescale_kernel[grid](
                     x_c,
                     out,
@@ -535,7 +555,7 @@ def fast_decode_packed_u8_into(
     device: torch.device,
 ) -> bool:
     """Fused CUDA decode of packed tiles directly from mmap u32 streams into ``q_out[local_i]``."""
-    if device.type != "cuda" or not q_out.is_cuda or not q_out.is_contiguous():
+    if device.type != "cuda" or not accel.is_gpu_tensor(q_out) or not q_out.is_contiguous():
         return False
     ext = _get_fast_tile_decoder(device)
     if ext is None or not can_fast_decode_tiles(cc, N, K):
@@ -562,7 +582,7 @@ def fast_decode_packed_u8_into(
     bytes_per_mat = (N // 16) * (K // 16) * W * 4
     words_per_mat = bytes_per_mat // 4
     chunk_n = max(1, min(32, (64 << 20) // max(1, bytes_per_mat)))
-    cur_stream = torch.cuda.current_stream(device)
+    cur_stream = accel.current_stream(device)
     copy_into = getattr(hx, "_copy_part_into", None)
     prefetch_parts = getattr(hx, "_prefetch_parts", None)
     if prefetch_parts is not None and items:
@@ -704,7 +724,7 @@ class _StreamPackedLinearScaleMatmulFn(torch.autograd.Function):
         q_dev = decode_packed_q_u8(hx, tensor_name, dev)
         k_dim = int(a_sc.shape[-1])
         a2 = a_sc.reshape(-1, k_dim)
-        if a2.is_cuda:
+        if accel.is_gpu_tensor(a2):
             w_hi = u8_to_bf16_dequant(q_dev, centre, unit)
             del q_dev
             a_bf16 = a2 if a2.dtype == torch.bfloat16 else a2.to(torch.bfloat16)
@@ -736,7 +756,7 @@ class _StreamPackedLinearScaleMatmulFn(torch.autograd.Function):
 
         gz = gy_f32 * s_eff
         q_dev = decode_packed_q_u8(ctx.hx, ctx.tensor_name, dev)
-        if dev.type == "cuda":
+        if accel.is_gpu_device(dev):
             w_hi = u8_to_bf16_dequant(q_dev, ctx.centre, ctx.unit)
             del q_dev
             gz2 = gz.reshape(-1, gz.shape[-1]).to(torch.bfloat16)
@@ -773,7 +793,7 @@ class _PackedLinearScaleMatmulFn(torch.autograd.Function):
         q_dev = q_u8_ref.to(dev, non_blocking=True) if offload_q else q_u8_ref
         k_dim = int(a_sc.shape[-1])
         a2 = a_sc.reshape(-1, k_dim)
-        if a2.is_cuda:
+        if accel.is_gpu_tensor(a2):
             w_hi = u8_to_bf16_dequant(q_dev, centre, unit)
             a_bf16 = a2 if a2.dtype == torch.bfloat16 else a2.to(torch.bfloat16)
             # 1-GEMM BF16 Tensor Core linear (returns BF16, 2x less memory traffic than fp32 out)
@@ -809,7 +829,7 @@ class _PackedLinearScaleMatmulFn(torch.autograd.Function):
         # Fast 1-GEMM BF16 backward wrt activation
         gz = gy_f32 * s_eff
         q_dev = ctx.q_u8_ref.to(dev, non_blocking=True) if ctx.offload_q else ctx.q_u8_ref
-        if dev.type == "cuda":
+        if accel.is_gpu_device(dev):
             w_hi = u8_to_bf16_dequant(q_dev, ctx.centre, ctx.unit)
             gz2 = gz.reshape(-1, gz.shape[-1]).to(torch.bfloat16)
             ga2 = torch.mm(gz2, w_hi)
@@ -1088,7 +1108,7 @@ class _Plain8MatmulSTEFn(torch.autograd.Function):
         ctx.a_dtype = a_sc.dtype
         k_dim = int(a_sc.shape[-1])
         a2 = a_sc.reshape(-1, k_dim)
-        if a2.is_cuda and w_hi.dtype == torch.bfloat16:
+        if accel.is_gpu_tensor(a2) and w_hi.dtype == torch.bfloat16:
             a_bf16 = a2 if a2.dtype == torch.bfloat16 else a2.to(torch.bfloat16)
             return F.linear(a_bf16, w_hi).float().reshape(*a_sc.shape[:-1], w_hi.shape[0])
         return F.linear(a_sc.float(), w_hi.float())
@@ -1097,7 +1117,7 @@ class _Plain8MatmulSTEFn(torch.autograd.Function):
     def backward(ctx, grad_y: torch.Tensor):
         (w_hi,) = ctx.saved_tensors
         gy2 = grad_y.reshape(-1, grad_y.shape[-1])
-        if gy2.is_cuda and w_hi.dtype == torch.bfloat16:
+        if accel.is_gpu_tensor(gy2) and w_hi.dtype == torch.bfloat16:
             ga2 = torch.mm(gy2.to(torch.bfloat16), w_hi)
         else:
             ga2 = torch.mm(gy2.float(), w_hi.float())
@@ -1143,14 +1163,14 @@ def compute_head_logits(
     )
 
     if head_u is not None:
-        if q_h_lo is not None and qa.is_cuda:
+        if q_h_lo is not None and accel.is_gpu_tensor(qa):
             a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=torch.float32)
             a_hi = a_sc.to(torch.bfloat16)
             a_lo = (a_sc - a_hi.float()).to(torch.bfloat16)
             ql_raw = mm_f32(a_hi, q_h_hi.T) + mm_f32(a_lo, q_h_hi.T) + mm_f32(a_hi, q_h_lo.T)
         else:
             a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=torch.bfloat16)
-            if a_sc.is_cuda and q_h_hi.dtype == torch.bfloat16:
+            if accel.is_gpu_tensor(a_sc) and q_h_hi.dtype == torch.bfloat16:
                 ql_raw = F.linear(a_sc.to(torch.bfloat16), q_h_hi).float()
             else:
                 ql_raw = F.linear(a_sc.float(), q_h_hi.float())
@@ -1237,7 +1257,7 @@ def chunked_vocab_kl_grad(
 
             del lp_o, p_o, lp_q, p_q, fwd_kl
 
-            if dev.type == "cuda" and q_h_hi.dtype == torch.bfloat16:
+            if accel.is_gpu_device(dev) and q_h_hi.dtype == torch.bfloat16:
                 g_a = torch.mm(grad_ql.to(torch.bfloat16), q_h_hi)
             else:
                 g_a = torch.mm(grad_ql.float(), q_h_hi.float())

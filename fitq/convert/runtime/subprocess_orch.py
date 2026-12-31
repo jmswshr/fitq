@@ -76,6 +76,33 @@ def gpu0_device() -> str:
     return "xpu:0" if _on_xpu() else "cuda:0"
 
 
+def logical_gpu_device(gpu_id: str) -> str:
+    """Map a parsed GPU identifier to its in-process PyTorch logical device string.
+
+    On XPU this is ``xpu:<idx>`` where ``idx`` is the position within the visible set selected by
+    ``ONEAPI_DEVICE_SELECTOR`` / ``ZE_AFFINITY_MASK``; otherwise ``cuda:<idx>`` within
+    ``CUDA_VISIBLE_DEVICES`` / ``HIP_VISIBLE_DEVICES`` (falling back to the raw numeric id).
+    """
+    kind = "xpu" if _on_xpu() else "cuda"
+    gid = str(gpu_id)
+    vvar = visible_devices_var()
+    raw = os.environ.get(vvar)
+    visible: list[str] = []
+    if raw is not None:
+        if _on_xpu():
+            parsed = (_parse_oneapi_selector(raw) if vvar == "ONEAPI_DEVICE_SELECTOR"
+                      else _parse_ze_affinity(raw))
+            if parsed is not None:
+                visible = list(dict.fromkeys(parsed))
+        else:
+            visible = list(dict.fromkeys(t.strip() for t in raw.split(",") if t.strip()))
+    if gid in visible:
+        return f"{kind}:{visible.index(gid)}"
+    if gid.isdigit():
+        return f"{kind}:{int(gid)}"
+    return f"{kind}:0"
+
+
 def visible_devices_var() -> str:
     """The variable that decides which GPUs a process sees. On ROCm, HIP lets a non-empty HIP_VISIBLE_DEVICES win
     over CUDA_VISIBLE_DEVICES, so it is the one to read when a wrapper has set it. (An empty HIP_VISIBLE_DEVICES,
