@@ -21,11 +21,25 @@ _ENABLE_PLAIN_TRITON = True
 _ENABLE_BATCHED_1S = True
 
 try:
+    import importlib as _importlib
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import libdevice as _ld
 
-    _HAS_TRITON = True
+    _ld = None
+    for _ld_mod in (
+        "triton.language.extra.libdevice",
+        "triton.language.extra.intel.libdevice",
+        "triton.language.extra.cuda.libdevice",
+    ):
+        try:
+            _cand = _importlib.import_module(_ld_mod)
+        except Exception:
+            continue
+        if all(hasattr(_cand, _fn) for _fn in ("div_rn", "rint", "add_rn", "mul_rn", "sub_rn")):
+            _ld = _cand
+            break
+
+    _HAS_TRITON = _ld is not None
 except Exception:  # pragma: no cover - optional GPU accelerator
     triton = None
     tl = None
@@ -109,6 +123,10 @@ def _is_unmodified_quantize(q, expected_cls_fn) -> bool:
 def can_use_plain_triton(W: torch.Tensor, q, lazy: int) -> bool:
     """True when ``ldlq`` can execute ``Plain8Quantizer`` via Triton."""
     if not (_ENABLE_PLAIN_TRITON and _HAS_TRITON and accel.is_gpu_tensor(W) and W.dim() == 2):
+        return False
+    # Plain8 Triton kernel uses CUDA libdevice rounding + inner-loop tl.debug_barrier()
+    # which fails to link or stalls IGC on Intel XPU; PyTorch fallback is exact and fast.
+    if W.device.type == "xpu":
         return False
     from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if not triton_cuda_arch_ok(W.device):

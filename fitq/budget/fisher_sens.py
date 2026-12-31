@@ -734,7 +734,9 @@ def run_fisher_sensitivity(
         (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
         default=0,
     )
-    huge_layer_vram = bool(accel.is_gpu_device(dev) and max_layer_bf16_b > (16 << 30))
+    _gpu_total_b = int(accel.mem_get_info(dev)[1]) if accel.is_gpu_device(dev) else 0
+    _huge_thresh_b = min(16 << 30, int(_gpu_total_b * 0.25)) if _gpu_total_b > 0 else (16 << 30)
+    huge_layer_vram = bool(accel.is_gpu_device(dev) and max_layer_bf16_b > _huge_thresh_b)
     eff_offload_experts = (
         "always" if (huge_layer_vram and str(offload_experts) == "auto") else offload_experts
     )

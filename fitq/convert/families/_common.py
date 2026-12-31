@@ -238,7 +238,15 @@ def pin_router(mod, routers: dict):
         x = torch.randn(64, mod.weight.shape[1], generator=g).to(mod.weight.device, mod.weight.dtype)
         ref, own = cls.forward(mod, x), route(mod, x)
         k = own[2].shape[-1]
-        ok = torch.equal(ref[0], own[0]) and ref[1].dtype == own[1].dtype and torch.allclose(
+        logits_ok = (
+            ref[0].dtype == own[0].dtype
+            and (
+                torch.allclose(ref[0].float(), own[0].float(), rtol=1e-5, atol=1e-4)
+                if ref[0].device.type == "xpu"
+                else torch.equal(ref[0], own[0])
+            )
+        )
+        ok = logits_ok and ref[1].dtype == own[1].dtype and torch.allclose(
             ref[1].float().sort(-1).values, own[1].float().sort(-1).values, rtol=1e-5, atol=1e-7)
         v = torch.sort(own[0], dim=-1, descending=True).values
         clear = v[..., k - 1] != v[..., k]

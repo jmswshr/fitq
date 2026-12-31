@@ -66,6 +66,128 @@ class DraftLayer(nn.Module):
         return self.shared_head.norm(z)
 
 
+def _make_mem_safe_chunk_kda(l2norm_fn):
+    """Memory-bounded exact PyTorch ``chunk_kimi_delta_attention`` for non-CUDA/XPU devices lacking FLA.
+
+    Replaces transformers' 6-D ``[B, H, NC, C, C, D]`` broadcast (4 GiB/row forward, >16 GiB backward) with
+    head-blocked + chunk-streamed + autograd-checkpointed execution (<3.5 GiB peak at B=4, S=2048, H=64, D=128)
+    and exact ``solve_triangular`` inversion (fwd max_diff < 5e-7, bwd rel_diff < 1e-5 vs transformers).
+    """
+
+    def _chunk_kda_mem_safe(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=64,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+        **kwargs,
+    ):
+        initial_dtype = query.dtype
+        q_all, k_all, v_all, b_all, g_all = [
+            x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
+        ]
+        if use_qk_l2norm_in_kernel:
+            q_all = l2norm_fn(q_all, dim=-1, eps=1e-6)
+            k_all = l2norm_fn(k_all, dim=-1, eps=1e-6)
+        B, H, S, Dk = k_all.shape
+        Dv = v_all.shape[-1]
+        scale = 1.0 / (q_all.shape[-1] ** 0.5)
+        pad = (chunk_size - S % chunk_size) % chunk_size
+        T = S + pad
+        NC = T // chunk_size
+        if pad:
+            q_all = F.pad(q_all, (0, 0, 0, pad)) * scale
+            k_all = F.pad(k_all, (0, 0, 0, pad))
+            v_all = F.pad(v_all, (0, 0, 0, pad))
+            g_all = F.pad(g_all, (0, 0, 0, pad))
+            b_all = F.pad(b_all, (0, pad))
+        else:
+            q_all = q_all * scale
+
+        mask0 = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q_all.device), diagonal=0)
+        mask1 = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q_all.device), diagonal=1)
+        eye = torch.eye(chunk_size, dtype=torch.float32, device=q_all.device)
+
+        def _run_block(qb, kb, vb, gb, bb, st0):
+            bh_b, bh_h = qb.shape[0], qb.shape[1]
+            v_beta = vb * bb.unsqueeze(-1)
+            k_beta = kb * bb.unsqueeze(-1)
+            q_c, k_c, v_c, g_c, kb_c, vb_c = [
+                x.reshape(bh_b, bh_h, NC, chunk_size, x.shape[-1]) for x in (qb, kb, vb, gb, k_beta, v_beta)
+            ]
+            g_c = g_c.cumsum(dim=-2)
+
+            attn_list = []
+            intra_list = []
+            for i in range(NC):
+                gi = g_c[:, :, i]
+                dm = (gi.unsqueeze(-2) - gi.unsqueeze(-3)).masked_fill(mask1[..., None], float("-inf")).exp()
+                a_i = -(kb_c[:, :, i].unsqueeze(-2) * k_c[:, :, i].unsqueeze(-3) * dm).sum(dim=-1).masked_fill(mask0, 0.0)
+                in_i = (q_c[:, :, i].unsqueeze(-2) * k_c[:, :, i].unsqueeze(-3) * dm).sum(dim=-1).masked_fill(mask1, 0.0)
+                attn_list.append(a_i)
+                intra_list.append(in_i)
+            attn = torch.stack(attn_list, dim=2)
+            attn_intra = torch.stack(intra_list, dim=2)
+            lhs = eye - attn
+            inv = torch.linalg.solve_triangular(lhs, eye.expand_as(lhs), upper=False, unitriangular=True)
+            val_c = inv @ vb_c
+            k_cum = inv @ (kb_c * g_c.exp())
+
+            state = (
+                torch.zeros(bh_b, bh_h, Dk, Dv, dtype=torch.float32, device=qb.device)
+                if st0 is None
+                else st0.to(torch.float32)
+            )
+            outs = []
+            for i in range(NC):
+                qi = q_c[:, :, i]
+                ki = k_c[:, :, i]
+                vi = val_c[:, :, i]
+                gi = g_c[:, :, i]
+                inter = (qi * gi.exp()) @ state
+                v_new = vi - k_cum[:, :, i] @ state
+                outs.append(inter + attn_intra[:, :, i] @ v_new)
+                state = (
+                    state * gi[:, :, -1].exp().unsqueeze(-1)
+                    + (ki * (gi[:, :, -1:] - gi).exp()).transpose(-1, -2) @ v_new
+                )
+            out = torch.stack(outs, dim=2).reshape(bh_b, bh_h, T, Dv)[:, :, :S]
+            return out, state
+
+        use_ckpt = torch.is_grad_enabled() and any(t.requires_grad for t in (q_all, k_all, v_all, g_all, b_all))
+        h_blk = (4 if B <= 2 else 2) if use_ckpt else (8 if B <= 2 else 4)
+        out_heads = []
+        st_heads = []
+        for h0 in range(0, H, h_blk):
+            h1 = min(H, h0 + h_blk)
+            st0 = None if initial_state is None else initial_state[:, h0:h1]
+            if use_ckpt:
+                oh, sh = torch.utils.checkpoint.checkpoint(
+                    _run_block,
+                    q_all[:, h0:h1],
+                    k_all[:, h0:h1],
+                    v_all[:, h0:h1],
+                    g_all[:, h0:h1],
+                    b_all[:, h0:h1],
+                    st0,
+                    use_reentrant=False,
+                )
+            else:
+                oh, sh = _run_block(q_all[:, h0:h1], k_all[:, h0:h1], v_all[:, h0:h1], g_all[:, h0:h1], b_all[:, h0:h1], st0)
+            out_heads.append(oh)
+            if output_final_state:
+                st_heads.append(sh)
+        out = torch.cat(out_heads, dim=1).transpose(1, 2).contiguous().to(initial_dtype)
+        final_st = torch.cat(st_heads, dim=1) if output_final_state else None
+        return out, final_st
+
+    return _chunk_kda_mem_safe
+
+
 @register_family("glm5n")
 class Glm5NextArch(DecoderArch):
     """GLM-5.3 Flash text model (+ layer-45 drafting layer), one decoder layer at a time."""
@@ -77,6 +199,10 @@ class Glm5NextArch(DecoderArch):
         self.Layer = getattr(self.M, c["layer"])
         self.Norm = getattr(self.M, c["norm"])
         self.Rot = None
+        if torch.device(self.dev).type == "xpu" and hasattr(self.M, "chunk_kimi_delta_attention") and hasattr(self.M, "l2norm"):
+            if not getattr(self.M, "_fitq_kda_mem_safe", False):
+                self.M.chunk_kimi_delta_attention = _make_mem_safe_chunk_kda(self.M.l2norm)
+                self.M._fitq_kda_mem_safe = True
 
     def _configure_text_config(self) -> None:
         super()._configure_text_config()

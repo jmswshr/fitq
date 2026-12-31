@@ -204,10 +204,13 @@ def _resolve_standin_expert_batch(N: int, K: int, expert_batch: int, dev: torch.
         except Exception:
             free_b, total_b, cached_free = 0, 0, 0
         avail_b = int(free_b) + cached_free
-        if int(total_b) > 0 and avail_b <= (20 << 30):
+        if int(total_b) > 0 and (avail_b <= (20 << 30) or int(total_b) <= (36 << 30)):
             # Transient FP32 RHT scratch is ~8x [N, K] fp32 per expert; keep proportional headroom above it.
+            # On <= 36 GiB cards (e.g. 32 GiB Arc B70), cap against 35% of total VRAM up front so cursor
+            # init and mid-layer strict_batch loads stay consistent without shrinking under backward pressure.
+            eff_avail_b = min(avail_b, int(total_b * 0.35)) if int(total_b) <= (36 << 30) else avail_b
             headroom_b = min(4 << 30, max(1 << 30, int(total_b * 0.15)))
-            usable_b = max(0, avail_b - headroom_b)
+            usable_b = max(0, eff_avail_b - headroom_b)
             per_expert_b = max(1, 8 * 4 * int(N) * int(K))
             auto_step = max(1, usable_b // per_expert_b)
             step = min(step, auto_step)
