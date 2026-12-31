@@ -46,10 +46,10 @@ def is_xpu_build() -> bool:
     try:
         if not hasattr(torch, "xpu"):
             return False
-        if getattr(getattr(torch, "version", None), "xpu", None):
-            return True
         if getattr(torch.version, "cuda", None) or getattr(torch.version, "hip", None):
             return False
+        if getattr(getattr(torch, "version", None), "xpu", None):
+            return True
         return _xpu_runtime_present()
     except Exception:
         return False

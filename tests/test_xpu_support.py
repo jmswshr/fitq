@@ -35,7 +35,17 @@ def _fake_xpu_build(monkeypatch, *, available: bool = True):
     monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
 
 
+def _fake_non_xpu_build(monkeypatch, *, cuda: str | None = None, hip: str | None = None):
+    monkeypatch.setattr(torch.version, "xpu", None, raising=False)
+    monkeypatch.setattr(torch.version, "cuda", cuda, raising=False)
+    monkeypatch.setattr(torch.version, "hip", hip, raising=False)
+    monkeypatch.setattr(accel, "_xpu_runtime_present", lambda: False)
+    monkeypatch.setattr(orch, "_xpu_runtime_present", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
 def test_accel_detection_wrappers_and_oom_errors(monkeypatch):
+    _fake_non_xpu_build(monkeypatch)
     assert accel.is_xpu_build() is False
     assert accel.is_xpu_available() is False
     assert accel.gpu_device_type() == "cpu"
@@ -134,6 +144,7 @@ def test_xpu_env_pinning_hiding_and_parse_gpus(monkeypatch):
 
 
 def test_gpu0_device_zero_init_helper(monkeypatch):
+    _fake_non_xpu_build(monkeypatch, cuda="12.4")
     assert orch.gpu0_device() == "cuda:0"
     _fake_xpu_build(monkeypatch, available=True)
     assert orch.gpu0_device() == "xpu:0"
@@ -356,9 +367,7 @@ def test_build_xpu_backend_delegates_to_sycl(monkeypatch, tmp_path):
 
 
 def test_build_prebuild_child_env_hides_gpus(monkeypatch):
-    monkeypatch.setattr(torch.version, "xpu", None, raising=False)
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    _fake_non_xpu_build(monkeypatch, cuda="12.4")
     monkeypatch.setattr(cuda_build, "is_built", lambda name, arch: False)
     monkeypatch.setenv("ZE_AFFINITY_MASK", "1")
     seen: dict = {}
@@ -565,6 +574,7 @@ def test_eval_shards_xpu_env_and_device_mapping(monkeypatch):
 def test_heal_multi_gpu_worker_env_xpu_and_cuda(monkeypatch):
     from fitq.heal import multi_gpu as mg
 
+    _fake_non_xpu_build(monkeypatch, cuda="12.4")
     assert mg._worker_gpu_env("2") == {
         "CUDA_VISIBLE_DEVICES": "2",
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",

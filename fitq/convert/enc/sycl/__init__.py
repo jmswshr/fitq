@@ -163,6 +163,15 @@ def _compile_extension(name: str, output_path: Path):
         output_path.unlink()
     from torch.utils import cpp_extension
 
+    icpx = _icpx_path()
+    old_path = os.environ.get("PATH")
+    added_path = False
+    if icpx:
+        icpx_dir = str(Path(icpx).resolve().parent)
+        parts = (old_path or "").split(os.pathsep) if old_path else []
+        if icpx_dir not in parts:
+            os.environ["PATH"] = icpx_dir + (os.pathsep + old_path if old_path else "")
+            added_path = True
     try:
         return cpp_extension.load(
             name=mod,
@@ -174,6 +183,12 @@ def _compile_extension(name: str, output_path: Path):
         )
     except Exception as exc:
         raise RuntimeError(f"SYCL encoder {name} ({sycl_name}) compile failed:\n{exc}") from exc
+    finally:
+        if added_path:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
 
 
 def _import_so(mod: str, so_path: Path):

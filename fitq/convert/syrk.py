@@ -411,7 +411,11 @@ def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) 
     """
     if H.numel() == 0:
         return True
-    if accel.is_gpu_tensor(H) and os.environ.get("FITQ_GRAM_PSD_CPU", "").strip().lower() in ("1", "true", "yes"):
+    _psd_cpu_env = os.environ.get("FITQ_GRAM_PSD_CPU", "").strip().lower()
+    if accel.is_gpu_tensor(H) and (
+        _psd_cpu_env in ("1", "true", "yes")
+        or (H.device.type == "xpu" and _psd_cpu_env not in ("0", "false", "no"))
+    ):
         H = H.detach().to("cpu")
     Hc = H.to(dtype=torch.float32, copy=True)
     if not symmetric:

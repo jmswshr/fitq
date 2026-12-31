@@ -29,6 +29,8 @@ def test_query_gpu_total_vram_bytes_physical_ids_and_uuid_zero_cuda_init(monkeyp
     monkeypatch.setattr(subprocess, "run", _fake_smi_run(smi_out))
 
     import torch
+    monkeypatch.setattr(torch.version, "cuda", "12.4", raising=False)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("CUDA init forbidden")))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("CUDA init forbidden")))
 
@@ -46,6 +48,8 @@ def test_query_gpu_total_vram_bytes_unified_memory_gb10(monkeypatch):
     monkeypatch.setattr("fitq.convert.runner.available_host_ram_bytes", lambda **_kw: 96 << 30)
 
     import torch
+    monkeypatch.setattr(torch.version, "cuda", "12.4", raising=False)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("CUDA init forbidden")))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("CUDA init forbidden")))
 
@@ -55,6 +59,9 @@ def test_query_gpu_total_vram_bytes_unified_memory_gb10(monkeypatch):
 
 def test_query_gpu_total_vram_bytes_planted_fault_missing_smi(monkeypatch):
     """Planted fault control: missing or failing nvidia-smi returns empty list cleanly without raising or initing CUDA."""
+    import torch
+    monkeypatch.setattr(torch.version, "cuda", "12.4", raising=False)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no nvidia-smi")))
     assert orch.query_gpu_total_vram_bytes(["0", "1"]) == []
 

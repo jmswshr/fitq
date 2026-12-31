@@ -161,6 +161,7 @@ def test_build_rocm_builds_all_fitq2_hip_clean_kernels(monkeypatch):
 
 def test_build_cuda_keeps_all_kernels_when_not_hip(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.version, "cuda", "12.4", raising=False)
     rk = cuda_build.runtime_kernels()
     assert set(rk) == {"fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused", "fitq2_fast_cuda"}
     assert set(rk) == set(cuda_build.KERNELS)
