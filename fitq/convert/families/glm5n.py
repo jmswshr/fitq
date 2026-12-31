@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import re
 
 import torch
 import torch.nn as nn
@@ -274,6 +275,67 @@ class Glm5NextArch(DecoderArch):
         )
         self._bind_experts(mod, layer_idx, offload_names, chunk_size)
         return mod
+
+    def prepopulate_shared_experts(self, l: int, store, *, compute_device: str = "cpu") -> bool:
+        """Stream per-expert BF16 checkpoint tensors directly into ``SharedExpertStore`` (zero private stacking buffer)."""
+        if store is None:
+            return False
+        tag = f"L{int(l):03d}"
+        if store.has_layer(tag):
+            return True
+        ex_cfg = (self.st.arch.get("experts") or {}) if self.st is not None else {}
+        ex_mod = ex_cfg.get("module")
+        if not ex_mod or ex_cfg.get("layout") != "per_expert_checkpoint":
+            return False
+        p = self.layer_prefix(l)
+        rx = re.compile("^" + re.escape(ex_mod) + r"\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+        keys: dict[str, dict[int, str]] = {}
+        for k in self.layer_names(l):
+            m = rx.match(k[len(p) :])
+            if m is None:
+                continue
+            if self.ck.blockfp(k) is not None:
+                return False
+            keys.setdefault(m.group(2), {})[int(m.group(1))] = k
+        if not {"gate_proj", "up_proj", "down_proj"}.issubset(keys):
+            return False
+        E = len(keys["down_proj"])
+        if E <= 0 or any(sorted(d) != list(range(E)) for d in keys.values()):
+            return False
+
+        from concurrent.futures import ThreadPoolExecutor
+        import os as _os
+        from fitq.convert.shared_experts import SharedTensorSpec
+
+        I, D = int(self.tc.moe_intermediate_size), int(self.D)
+        gu_name, dn_name = f"{ex_mod}.gate_up_proj", f"{ex_mod}.down_proj"
+        specs = [
+            SharedTensorSpec(gu_name, (E, 2 * I, D), self.dtype),
+            SharedTensorSpec(dn_name, (E, D, I), self.dtype),
+        ]
+        n_workers = max(1, min(8, (_os.cpu_count() or 2) // 4, E))
+
+        def _populate_cpu(dst: dict[str, torch.Tensor]) -> None:
+            gu_dst, dn_dst = dst[gu_name], dst[dn_name]
+
+            def _do_expert(e: int) -> None:
+                g = self.ck.get(keys["gate_proj"][e])
+                u = self.ck.get(keys["up_proj"][e])
+                d = self.ck.get(keys["down_proj"][e])
+                gu_dst[e, :I].copy_(g)
+                gu_dst[e, I:].copy_(u)
+                dn_dst[e].copy_(d)
+                del g, u, d
+
+            if n_workers <= 1:
+                for e in range(E):
+                    _do_expert(e)
+            else:
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="fitq-glm5n-shx") as pool:
+                    list(pool.map(_do_expert, range(E)))
+
+        store.get_or_create(tag, specs, _populate_cpu)
+        return bool(store.has_layer(tag))
 
     def build_layer(
         self,

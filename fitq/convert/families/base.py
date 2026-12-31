@@ -594,6 +594,10 @@ class FamilyAdapter(ABC):
             return None
         tag = f"L{int(l):03d}"
         if not store.has_layer(tag):
+            prepop = getattr(self, "prepopulate_shared_experts", None)
+            if callable(prepop):
+                prepop(l, store, compute_device="cpu")
+        if not store.has_layer(tag):
             return None
         shared = store.open_readonly(tag)
         want = set(self.expert_tensor_names(""))
