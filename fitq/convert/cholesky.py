@@ -19,6 +19,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
+from fitq.convert.runtime import accel
 from fitq.convert.runtime.compat import all_finite
 
 if TYPE_CHECKING:
@@ -53,6 +54,8 @@ _LOW_FP64_CAPS = frozenset({(7, 5), (8, 6), (8, 7), (8, 9)})
 # Auto CPU-BLAS threshold on 1/64-FP64 consumer/workstation GPUs: small MoE Hessians (D <= 2048) stay on GPU,
 # while large dense Hessians (D >= 4096, e.g. 4096..22016) route to exact FP64 CPU-BLAS + async background prefetch.
 _AUTO_CPU_MIN_DIM = 4096
+# Intel XPU always routes FP64 Cholesky to CPU-BLAS at a lower threshold (EPYC CPU is faster than the XPU fallback).
+_AUTO_CPU_MIN_DIM_XPU = 1024
 # Probe at the actual CPU-routing threshold (4096) so small-matrix PCIe/thread overhead never causes
 # false-negative cpu_faster=False on 1/64-FP64 consumer GPUs; step down to 2048 only on very tight VRAM.
 _PROBE_DIM = 4096
@@ -101,17 +104,45 @@ def _available_cpu_threads() -> int:
     return max(1, os.cpu_count() or 1)
 
 
-def _normalize_cuda_device(device: torch.device | str | int | None) -> torch.device | None:
+def _normalize_gpu_device(device: torch.device | str | int | None) -> torch.device | None:
     if device is None:
-        if not torch.cuda.is_available():
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        if accel.is_xpu_available():
+            return torch.device("xpu", int(torch.xpu.current_device()))
+        return None
+    if isinstance(device, int):
+        if torch.cuda.is_available():
+            dev = torch.device("cuda", device)
+        elif accel.is_xpu_available():
+            dev = torch.device("xpu", device)
+        else:
             return None
-        return torch.device("cuda", torch.cuda.current_device())
-    dev = torch.device(f"cuda:{device}" if isinstance(device, int) else device)
+    else:
+        dev = torch.device(device)
+    if dev.type == "xpu":
+        if not accel.is_xpu_available():
+            return None
+        if dev.index is None:
+            return torch.device("xpu", int(torch.xpu.current_device()))
+        return dev
     if dev.type != "cuda" or not torch.cuda.is_available():
         return None
     if dev.index is None:
         return torch.device("cuda", torch.cuda.current_device())
     return dev
+
+
+_normalize_cuda_device = _normalize_gpu_device
+
+
+def _as_gpu_device(device: torch.device | str | int | None) -> torch.device | None:
+    if device is None:
+        return None
+    if isinstance(device, int):
+        kind = "xpu" if (accel.is_xpu_build() and not torch.cuda.is_available()) else "cuda"
+        return torch.device(kind, int(device))
+    return torch.device(device)
 
 
 def _classify_compute_capability(major: int, minor: int) -> bool | None:
@@ -203,6 +234,16 @@ def trtri_lower_fp64(
     n = int(work.shape[-1])
     if n == 0 or work.numel() == 0:
         return work
+    if work.device.type == "xpu":
+        cpu_work = work.detach().cpu()
+        out_cpu = trtri_lower_fp64(
+            cpu_work, inplace=False, assume_lower_zero=True, use_scipy=use_scipy, leaf=leaf
+        )
+        out = out_cpu.to(work.device)
+        if inplace:
+            work.copy_(out)
+            return work
+        return out
     if work.device.type == "cpu" and use_scipy and _get_scipy_dtrtri() is not None and not work.requires_grad:
         if work.dim() == 2:
             return _trtri_lower_scipy_2d(work)
@@ -285,20 +326,20 @@ def _ensure_col_major_gpu(U: torch.Tensor) -> torch.Tensor:
 def copy_to_cpu_pinned(
     tensor: torch.Tensor,
     *,
-    stream: torch.cuda.Stream | None = None,
+    stream: Any = None,
 ) -> torch.Tensor:
-    """Copy a CUDA tensor into pinned host memory asynchronously and synchronize that copy."""
-    if tensor.device.type != "cuda":
+    """Copy a GPU (CUDA/XPU) tensor into pinned host memory asynchronously and synchronize that copy."""
+    if not accel.is_gpu_device(tensor.device):
         return tensor.detach().cpu()
     dev = tensor.device
     buf = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
-    cur = torch.cuda.current_stream(dev)
+    cur = accel.current_stream(dev)
     if stream is None:
         buf.copy_(tensor, non_blocking=True)
         cur.synchronize()
     else:
         stream.wait_stream(cur)
-        with torch.cuda.stream(stream):
+        with accel.stream(stream):
             buf.copy_(tensor, non_blocking=True)
         tensor.record_stream(stream)
         stream.synchronize()
@@ -310,10 +351,10 @@ def copy_to_gpu_pinned(
     device: torch.device,
     *,
     col_major: bool = False,
-    stream: torch.cuda.Stream | None = None,
+    stream: Any = None,
 ) -> torch.Tensor:
-    """Copy a CPU tensor to CUDA via pinned memory with optional column-major inner stride ``(1, n)``."""
-    if device.type != "cuda":
+    """Copy a CPU tensor to GPU (CUDA/XPU) via pinned memory with optional column-major inner stride ``(1, n)``."""
+    if not accel.is_gpu_device(device):
         out = tensor_cpu.to(device=device)
         if col_major:
             n = out.shape[-1]
@@ -333,7 +374,7 @@ def copy_to_gpu_pinned(
     else:
         src = tensor_cpu if tensor_cpu.is_pinned() else tensor_cpu.contiguous().pin_memory()
 
-    cur = torch.cuda.current_stream(device)
+    cur = accel.current_stream(device)
     if stream is None:
         dst = (
             torch.empty(src.shape, dtype=src.dtype, device=device).transpose(-1, -2)
@@ -346,7 +387,7 @@ def copy_to_gpu_pinned(
     else:
         # Allocate AND copy on `stream` so CUDACachingAllocator never recycles a block still
         # owned by in-flight kernels on `cur` (fixes cross-stream overwrite race under CholeskyPrefetcher).
-        with torch.cuda.stream(stream):
+        with accel.stream(stream):
             dst = (
                 torch.empty(src.shape, dtype=src.dtype, device=device).transpose(-1, -2)
                 if col_major
@@ -397,8 +438,9 @@ def hinv_chol_cpu_single(
     ``H.device`` with column-major inner stride ``(1, n)``.
     """
     orig_dev = H.device
-    if orig_dev.type == "cuda":
-        copy_stream = torch.cuda.Stream(device=orig_dev)
+    is_gpu = accel.is_gpu_device(orig_dev)
+    if is_gpu:
+        copy_stream = accel.Stream(device=orig_dev)
         H_cpu = copy_to_cpu_pinned(H.detach(), stream=copy_stream)
     else:
         copy_stream = None
@@ -414,7 +456,7 @@ def hinv_chol_cpu_single(
     finally:
         _release_thread_cap(entered)
     del H_cpu
-    if orig_dev.type != "cuda":
+    if not is_gpu:
         return U_cpu
     out = copy_to_gpu_pinned(U_cpu, orig_dev, col_major=True, stream=copy_stream)
     del U_cpu
@@ -438,9 +480,9 @@ def precompute_ldlq_cpu_single(
     ``CholeskyPrefetcher`` never serializes behind active GPU LDLQ kernels on the default stream.
     """
     orig_dev = H.device
-    is_cuda = orig_dev.type == "cuda"
-    copy_stream = torch.cuda.Stream(device=orig_dev) if is_cuda else None
-    H_cpu = copy_to_cpu_pinned(H.detach(), stream=copy_stream) if is_cuda else H.detach()
+    is_gpu = accel.is_gpu_device(orig_dev)
+    copy_stream = accel.Stream(device=orig_dev) if is_gpu else None
+    H_cpu = copy_to_cpu_pinned(H.detach(), stream=copy_stream) if is_gpu else H.detach()
     entered = _acquire_thread_cap(_SINGLE_CPU_MAX_THREADS)
     try:
         Hc = H_cpu.to(dtype=torch.float64, copy=True)
@@ -486,7 +528,7 @@ def precompute_ldlq_cpu_single(
     finally:
         _release_thread_cap(entered)
 
-    if not is_cuda:
+    if not is_gpu:
         return dead_cpu, U_cpu, Ubinv_cpu
     dead_gpu = copy_to_gpu_pinned(dead_cpu, orig_dev, col_major=False, stream=copy_stream)
     U_gpu = copy_to_gpu_pinned(U_cpu, orig_dev, col_major=True, stream=copy_stream)
@@ -508,7 +550,7 @@ def _select_probe_dim(dev: torch.device, requested_dim: int | None = None) -> in
         from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 
         free_b, _ = _cap_mem_get_info(dev)
-        cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        cached_free = max(0, int(accel.memory_reserved(dev)) - int(accel.memory_allocated(dev)))
         if int(free_b) + cached_free < _PROBE_4096_MIN_FREE_BYTES:
             dim = _PROBE_FALLBACK_DIM
     except Exception:
@@ -526,7 +568,7 @@ def probe_fp64_cholesky_speed(
     Defaults to ``dim=_PROBE_DIM`` (4096, stepping down to 2048 if free VRAM < 640 MiB) so small-matrix
     PCIe and thread-launch overhead never causes false-negative ``cpu_faster=False`` on 1/64-FP64 GPUs.
     """
-    dev = _normalize_cuda_device(device)
+    dev = _normalize_gpu_device(device)
     if dev is None:
         return {"dim": int(_PROBE_DIM if dim is None else dim), "gpu_ms": 0.0, "cpu_ms": 0.0, "cpu_faster": False}
     n = _select_probe_dim(dev, dim)
@@ -542,16 +584,16 @@ def probe_fp64_cholesky_speed(
     w = min(128, n)
     _ = hinv_onepass_fp64(H[:w, :w], out_dtype=torch.float32)
     _ = hinv_chol_cpu_single(H[:w, :w], "fp64", out_dtype=torch.float32)
-    torch.cuda.synchronize(dev)
+    accel.synchronize(dev)
 
     t0 = time.perf_counter()
     _ = hinv_onepass_fp64(H, out_dtype=torch.float32)
-    torch.cuda.synchronize(dev)
+    accel.synchronize(dev)
     gpu_ms = (time.perf_counter() - t0) * 1000.0
 
     t1 = time.perf_counter()
     _ = hinv_chol_cpu_single(H, "fp64", out_dtype=torch.float32)
-    torch.cuda.synchronize(dev)
+    accel.synchronize(dev)
     cpu_ms = (time.perf_counter() - t1) * 1000.0
 
     return {
@@ -576,10 +618,12 @@ def _cached_probe(dev: torch.device, *, dim: int | None = None) -> dict[str, flo
 
 
 def is_low_fp64_gpu(device: torch.device | str | int | None = None) -> bool:
-    """Return True if ``device`` is a 1/64-FP64 consumer/workstation CUDA GPU (False on 1/2-FP64 datacenter/CPU)."""
-    dev = _normalize_cuda_device(device)
+    """Return True if ``device`` is a 1/64-FP64 consumer/workstation CUDA GPU or any Intel XPU (False on 1/2-FP64 datacenter/CPU)."""
+    dev = _normalize_gpu_device(device)
     if dev is None:
         return False
+    if dev.type == "xpu":
+        return True
     idx = int(dev.index or 0)
     with _CACHE_LOCK:
         cached = _LOW_FP64_CACHE.get(idx)
@@ -612,7 +656,7 @@ def should_use_cpu_cholesky(
         ``for_async_prefetch=True`` since background CPU work hides behind concurrent GPU LDLQ,
         and gated by the cached < 50 ms micro-probe for synchronous calls).
     """
-    dev = _normalize_cuda_device(device)
+    dev = _normalize_gpu_device(device)
     if dev is None:
         return False
     mode = cholesky_device_mode() if cholesky_device is None else cholesky_device.strip().lower()
@@ -625,6 +669,10 @@ def should_use_cpu_cholesky(
     # mode == "auto"
     if not is_low_fp64_gpu(dev):
         return False
+    if dev.type == "xpu":
+        if int(n) < _AUTO_CPU_MIN_DIM_XPU:
+            return False
+        return True
     if int(n) < _AUTO_CPU_MIN_DIM:
         return False
     if for_async_prefetch:
@@ -740,29 +788,29 @@ def hinv_chol_batch_cpu_overlapped(
     if B == 0:
         return torch.empty((0, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
 
-    is_cuda = dev.type == "cuda"
+    is_gpu = accel.is_gpu_device(dev)
     workers, tpw = _choose_cpu_batch_workers(B, n)
     # Chunk size balances D2H/CPU/H2D overlap without inflating event overhead.
     chunk = max(1, min(B, workers))
 
-    if is_cuda:
-        d2h_stream = torch.cuda.Stream(device=dev)
-        h2d_stream = torch.cuda.Stream(device=dev)
-        cur_stream = torch.cuda.current_stream(dev)
+    if is_gpu:
+        d2h_stream = accel.Stream(device=dev)
+        h2d_stream = accel.Stream(device=dev)
+        cur_stream = accel.current_stream(dev)
         d2h_stream.wait_stream(cur_stream)
         capacity = min(B, 2 * chunk)
         h_pin = torch.empty((capacity, n, n), dtype=Hs.dtype, pin_memory=True)
         u_pin = torch.empty((capacity, n, n), dtype=res_dtype, pin_memory=True).transpose(-1, -2)
-        with torch.cuda.stream(h2d_stream):
+        with accel.stream(h2d_stream):
             out = torch.empty((B, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
 
         def _input(start, end, off):
-            with torch.cuda.stream(d2h_stream):
+            with accel.stream(d2h_stream):
                 h_pin[off:off+end-start].copy_(Hs[start:end], non_blocking=True)
                 return d2h_stream.record_event()
 
         def _output(start, end, off):
-            with torch.cuda.stream(h2d_stream):
+            with accel.stream(h2d_stream):
                 out[start:end].copy_(u_pin[off:off+end-start], non_blocking=True)
                 return h2d_stream.record_event()
 
@@ -837,7 +885,7 @@ def hinv_chol_batch_cpu_overlapped(
                         torch.set_num_threads(_SAVED_NUM_THREADS)
                     _SAVED_NUM_THREADS = None
         # Always drain DMA streams before pinned host buffers go out of scope.
-        if is_cuda:
+        if is_gpu:
             if d2h_stream is not None:
                 d2h_stream.synchronize()
             if h2d_stream is not None:
@@ -1141,10 +1189,10 @@ def _compute_expert_chunk_cpu(
                 Hop_cpu, op_lbls, mode, out_dtype, err_cls=err_cls, assume_finite=False
             )
 
-    if target_device is None or target_device.type != "cuda":
+    if target_device is None or not accel.is_gpu_device(target_device):
         return ExpertChunkCholesky(Uq=Uq_cpu, Uop=Uop_cpu, dead_q=dead_cpu, Ubinv_q=Ubinv_cpu)
 
-    copy_stream = torch.cuda.Stream(device=target_device)
+    copy_stream = accel.Stream(device=target_device)
     Uq_out = copy_to_gpu_pinned(Uq_cpu, target_device, col_major=True, stream=copy_stream)
     del Uq_cpu
     Uop_out = None
@@ -1196,7 +1244,7 @@ class AsyncCholeskyPrefetcher:
             raise ValueError(f"AsyncCholeskyPrefetcher: max_vram_frac must be in (0, 1], got {max_vram_frac}")
         self._max_inflight = int(max_inflight)
         self._max_vram_frac = float(max_vram_frac)
-        self._device = None if device is None else (torch.device(f"cuda:{device}") if isinstance(device, int) else torch.device(device))
+        self._device = _as_gpu_device(device)
         self._vram_query_fn = vram_query_fn
         self._lock = threading.Lock()
         self._closed = False
@@ -1240,7 +1288,7 @@ class AsyncCholeskyPrefetcher:
             free_b, total_b = self._vram_query_fn(qdev)
             return int(free_b), int(total_b)
         target = dev if dev is not None else self._device
-        if target is None or target.type != "cuda" or not torch.cuda.is_available():
+        if target is None or not accel.is_gpu_device(target) or not accel.is_gpu_available():
             return None
         from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 
@@ -1335,14 +1383,14 @@ class AsyncCholeskyPrefetcher:
         tdev = (
             H.device
             if target_device is None
-            else (torch.device(f"cuda:{target_device}") if isinstance(target_device, int) else torch.device(target_device))
+            else _as_gpu_device(target_device)
         )
         res_dtype = eff_out_dtype if eff_out_dtype is not None else torch.float64
         elem_b = 4 if res_dtype == torch.float32 else 8
-        est_b = int(H.numel()) * elem_b if (tdev.type == "cuda" or self._vram_query_fn is not None) else 0
+        est_b = int(H.numel()) * elem_b if (accel.is_gpu_device(tdev) or self._vram_query_fn is not None) else 0
         if not self._preflight_slot(key, est_b, tdev):
             return False
-        H_cpu = copy_to_cpu_pinned(H.detach()) if H.device.type == "cuda" else H.detach().clone()
+        H_cpu = copy_to_cpu_pinned(H.detach()) if accel.is_gpu_device(H.device) else H.detach().clone()
 
         def _work() -> torch.Tensor:
             entered = _acquire_thread_cap(_SINGLE_CPU_MAX_THREADS)
@@ -1360,9 +1408,9 @@ class AsyncCholeskyPrefetcher:
                     )
                 raise err_cls(f"{what}: Cholesky inverse factor U contains NaN or Inf")
             assert U_cpu is not None
-            if tdev.type != "cuda":
+            if not accel.is_gpu_device(tdev):
                 return U_cpu
-            stream = torch.cuda.Stream(device=tdev)
+            stream = accel.Stream(device=tdev)
             return copy_to_gpu_pinned(U_cpu, tdev, col_major=True, stream=stream)
 
         return self.submit(key, _work, est_vram_bytes=est_b, device=tdev)
@@ -1383,21 +1431,21 @@ class AsyncCholeskyPrefetcher:
         tdev = (
             H.device
             if target_device is None
-            else (torch.device(f"cuda:{target_device}") if isinstance(target_device, int) else torch.device(target_device))
+            else _as_gpu_device(target_device)
         )
         n = int(H.shape[-1])
-        est_b = (n * n * 4 + n * int(d) * 4 + n) if (tdev.type == "cuda" or self._vram_query_fn is not None) else 0
+        est_b = (n * n * 4 + n * int(d) * 4 + n) if (accel.is_gpu_device(tdev) or self._vram_query_fn is not None) else 0
         if not self._preflight_slot(key, est_b, tdev):
             return False
-        H_cpu = copy_to_cpu_pinned(H.detach()) if H.device.type == "cuda" else H.detach().clone()
+        H_cpu = copy_to_cpu_pinned(H.detach()) if accel.is_gpu_device(H.device) else H.detach().clone()
 
         def _work() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
             dead_c, U_c, Ubinv_c = precompute_ldlq_cpu_single(
                 H_cpu, damp, d, what, mode=mode, err_cls=err_cls
             )
-            if tdev.type != "cuda":
+            if not accel.is_gpu_device(tdev):
                 return dead_c, U_c, Ubinv_c
-            stream = torch.cuda.Stream(device=tdev)
+            stream = accel.Stream(device=tdev)
             dead_g = copy_to_gpu_pinned(dead_c, tdev, col_major=False, stream=stream)
             U_g = copy_to_gpu_pinned(U_c, tdev, col_major=True, stream=stream)
             Ubinv_g = (
@@ -1450,12 +1498,12 @@ class AsyncCholeskyPrefetcher:
         tdev = (
             Hq_t.device
             if target_device is None
-            else (torch.device(f"cuda:{target_device}") if isinstance(target_device, int) else torch.device(target_device))
+            else _as_gpu_device(target_device)
         )
         res_dtype = eff_out_dtype if eff_out_dtype is not None else torch.float64
         elem_b = 4 if res_dtype == torch.float32 else 8
         est_b = 0
-        if tdev.type == "cuda" or self._vram_query_fn is not None:
+        if accel.is_gpu_device(tdev) or self._vram_query_fn is not None:
             est_b += int(Hq_t.numel()) * elem_b
             if damp is not None and d > 1:
                 est_b += int(B_q) * int(n_q) * int(d) * elem_b + int(B_q) * int(n_q)
@@ -1464,10 +1512,10 @@ class AsyncCholeskyPrefetcher:
         if not self._preflight_slot(key, est_b, tdev):
             return False
 
-        Hq_cpu = copy_to_cpu_pinned(Hq_t.detach()) if Hq_t.device.type == "cuda" else Hq_t.detach().clone()
+        Hq_cpu = copy_to_cpu_pinned(Hq_t.detach()) if accel.is_gpu_device(Hq_t.device) else Hq_t.detach().clone()
         Hop_cpu = None
         if Hop_t is not None:
-            Hop_cpu = copy_to_cpu_pinned(Hop_t.detach()) if Hop_t.device.type == "cuda" else Hop_t.detach().clone()
+            Hop_cpu = copy_to_cpu_pinned(Hop_t.detach()) if accel.is_gpu_device(Hop_t.device) else Hop_t.detach().clone()
 
         return self.submit(
             key,

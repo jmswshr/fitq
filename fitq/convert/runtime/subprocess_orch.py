@@ -47,10 +47,39 @@ def _on_rocm() -> bool:
         return False
 
 
+def _xpu_runtime_present() -> bool:
+    try:
+        import torch
+        lib_dir = Path(torch.__file__).resolve().parent / "lib"
+        return any((lib_dir / name).is_file() for name in ("libtorch_xpu.so", "libc10_xpu.so"))
+    except Exception:
+        return False
+
+
+def _on_xpu() -> bool:
+    """True on a PyTorch XPU build without initializing Level Zero."""
+    try:
+        import torch
+        if not bool(getattr(torch, "xpu", None)):
+            return False
+        if getattr(torch.version, "cuda", None) or getattr(torch.version, "hip", None):
+            return False
+        if getattr(torch.version, "xpu", None):
+            return True
+        return _xpu_runtime_present()
+    except Exception:
+        return False
+
+
 def visible_devices_var() -> str:
     """The variable that decides which GPUs a process sees. On ROCm, HIP lets a non-empty HIP_VISIBLE_DEVICES win
     over CUDA_VISIBLE_DEVICES, so it is the one to read when a wrapper has set it. (An empty HIP_VISIBLE_DEVICES,
     as used to hide the cards from CPU-only runs, falls back to CUDA_VISIBLE_DEVICES.)"""
+    if _on_xpu():
+        ze = os.environ.get("ZE_AFFINITY_MASK")
+        if ze is not None and ze.strip():
+            return "ZE_AFFINITY_MASK"
+        return "ONEAPI_DEVICE_SELECTOR"
     if _on_rocm() and os.environ.get("HIP_VISIBLE_DEVICES"):
         return "HIP_VISIBLE_DEVICES"
     return "CUDA_VISIBLE_DEVICES"
@@ -58,13 +87,122 @@ def visible_devices_var() -> str:
 
 def gpu_env(gid) -> dict[str, str]:
     """Child environment that pins one GPU: CUDA_VISIBLE_DEVICES, and on ROCm HIP_VISIBLE_DEVICES too (a
-    HIP_VISIBLE_DEVICES inherited from a wrapper would otherwise override the pin)."""
+    HIP_VISIBLE_DEVICES inherited from a wrapper would otherwise override the pin). On XPU, pin via
+    ONEAPI_DEVICE_SELECTOR=level_zero:<gid> and clear an inherited ZE_AFFINITY_MASK."""
     g = str(gid)
+    if _on_xpu():
+        return {"ONEAPI_DEVICE_SELECTOR": f"level_zero:{g}", "ZE_AFFINITY_MASK": ""}
     return {"CUDA_VISIBLE_DEVICES": g, **({"HIP_VISIBLE_DEVICES": g} if _on_rocm() else {})}
 
 
+def hide_gpus_env() -> dict[str, str]:
+    """Child environment that hides every accelerator from CPU-only subprocesses."""
+    return {
+        "CUDA_VISIBLE_DEVICES": "",
+        "HIP_VISIBLE_DEVICES": "",
+        "ONEAPI_DEVICE_SELECTOR": "opencl:cpu",
+    }
+
+
+def _parse_ze_affinity(raw: str) -> list[str] | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    ids: list[str] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.isdigit():
+            ids.append(tok)
+        else:
+            return None
+    return list(dict.fromkeys(ids)) if ids else None
+
+
+def _parse_oneapi_selector(raw: str) -> list[str] | None:
+    """Parse ONEAPI_DEVICE_SELECTOR into explicitly selected level_zero GPU ids.
+
+    Returns [] when the selector hides every GPU, a list of ids when specific GPUs are selected,
+    and None when all GPUs are selected (caller falls back to sycl-ls).
+    """
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    clauses = [c.strip() for c in s.split(";") if c.strip()]
+    if not clauses:
+        return None
+    entries: list[tuple[bool, str, str]] = []
+    for clause in clauses:
+        cur_prefix = ""
+        for tok in [t.strip() for t in clause.split(",") if t.strip()]:
+            neg = tok.startswith("!")
+            body = tok[1:] if neg else tok
+            if ":" in body:
+                prefix, rest = body.split(":", 1)
+                cur_prefix = prefix.strip()
+            else:
+                rest = body.strip()
+            entries.append((neg, cur_prefix, rest.strip()))
+    if not entries:
+        return None
+    if all((not neg) and pref in ("", "opencl") and rest == "cpu" for neg, pref, rest in entries):
+        return []
+    if all(neg and pref == "level_zero" and rest in ("*", "", "gpu") for neg, pref, rest in entries):
+        return []
+    ids: list[str] = []
+    saw_lz = False
+    lz_all = False
+    for neg, pref, rest in entries:
+        if pref != "level_zero":
+            continue
+        saw_lz = True
+        if neg:
+            continue
+        if rest in ("*", "", "gpu"):
+            lz_all = True
+            continue
+        for part in rest.split("+"):
+            part = part.strip()
+            if part.isdigit():
+                ids.append(part)
+    if lz_all:
+        return None
+    if ids:
+        return list(dict.fromkeys(ids))
+    if not saw_lz:
+        return []
+    return None
+
+
+def _sycl_ls_gpu_ids() -> list[str]:
+    try:
+        r = subprocess.run(["sycl-ls"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    ids: list[str] = []
+    for ln in r.stdout.splitlines():
+        m = re.search(r"\[level_zero:gpu\]\[level_zero:(\d+)\]", ln)
+        if m is None:
+            m = re.search(r"\[level_zero:gpu:(\d+)\]", ln)
+        if m is not None:
+            ids.append(m.group(1))
+    return list(dict.fromkeys(ids))
+
+
 def detect_visible_gpus() -> list[str]:
-    """Detect visible CUDA GPU IDs WITHOUT initializing CUDA in the parent process."""
+    """Detect visible GPU IDs WITHOUT initializing CUDA or Level Zero in the parent process."""
+    if _on_xpu():
+        vvar = visible_devices_var()
+        raw = os.environ.get(vvar)
+        if raw is not None:
+            ids = (_parse_oneapi_selector(raw) if vvar == "ONEAPI_DEVICE_SELECTOR"
+                   else _parse_ze_affinity(raw))
+            if ids is not None:
+                return list(dict.fromkeys(ids))
+        return _sycl_ls_gpu_ids()
     cvd = os.environ.get(visible_devices_var())
     if cvd is not None:
         raw = [tok.strip() for tok in cvd.split(",") if tok.strip()]
@@ -96,7 +234,13 @@ def parse_gpus(spec: str | None, *, error_cls: type[Exception] = ValueError) -> 
     vvar = visible_devices_var()
     cvd = os.environ.get(vvar)
     if cvd is not None:
-        visible = list(dict.fromkeys(t.strip() for t in cvd.split(",") if t.strip()))
+        if _on_xpu():
+            parsed = (_parse_oneapi_selector(cvd) if vvar == "ONEAPI_DEVICE_SELECTOR"
+                      else _parse_ze_affinity(cvd))
+            visible = (list(dict.fromkeys(parsed)) if parsed is not None
+                       else list(dict.fromkeys(detect_visible_gpus())))
+        else:
+            visible = list(dict.fromkeys(t.strip() for t in cvd.split(",") if t.strip()))
         if not visible:
             raise error_cls(
                 f"--gpus {spec!r}: {vvar} is empty (no GPUs allocated to this process)"
@@ -131,7 +275,8 @@ def parse_gpus(spec: str | None, *, error_cls: type[Exception] = ValueError) -> 
     if s.lower() == "auto":
         gpus = detect_visible_gpus()
         if not gpus:
-            raise error_cls("--gpus auto: no CUDA GPUs detected (pass explicit GPU IDs like --gpus 0,1 or omit --gpus)")
+            kind = "XPU" if _on_xpu() else "CUDA"
+            raise error_cls(f"--gpus auto: no {kind} GPUs detected (pass explicit GPU IDs like --gpus 0,1 or omit --gpus)")
         return gpus
     parts = [p.strip() for p in s.split(",") if p.strip()]
     if not parts:
@@ -186,6 +331,42 @@ def _unified_cuda_free_bytes(idx_s: str, *, allow_torch_fallback: bool = True) -
     return 0
 
 
+def _query_xpu_total_vram_bytes(gpus: list[str] | tuple[str, ...]) -> list[int]:
+    """Query per-XPU total VRAM bytes in an isolated child process (parent stays zero-init)."""
+    script = (
+        "import json, torch\n"
+        "n = torch.xpu.device_count()\n"
+        "print(json.dumps([int(torch.xpu.get_device_properties(i).total_memory) for i in range(n)]))\n"
+    )
+    try:
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    text = (r.stdout or "").strip()
+    if not text:
+        return []
+    try:
+        totals = [int(x) for x in json.loads(text.splitlines()[-1])]
+    except (ValueError, TypeError, IndexError):
+        return []
+    visible = detect_visible_gpus()
+    out: list[int] = []
+    for gid in gpus:
+        g = str(gid).strip()
+        v: int | None = None
+        if g in visible:
+            idx = visible.index(g)
+            if idx < len(totals):
+                v = totals[idx]
+        if v is None and g.isdigit() and int(g) < len(totals):
+            v = totals[int(g)]
+        if v is not None and v > 0:
+            out.append(int(v))
+    return out
+
+
 def query_gpu_total_vram_bytes(gpus: list[str] | tuple[str, ...]) -> list[int]:
     """Query per-GPU total VRAM bytes for physical GPU IDs/UUIDs via ``nvidia-smi`` without initializing CUDA.
 
@@ -194,6 +375,8 @@ def query_gpu_total_vram_bytes(gpus: list[str] | tuple[str, ...]) -> list[int]:
     """
     if not gpus:
         return []
+    if _on_xpu():
+        return _query_xpu_total_vram_bytes(gpus)
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,memory.total,name,uuid", "--format=csv,noheader,nounits"],
@@ -298,7 +481,15 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     pp = [str(_PKG_ROOT)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(_PKG_ROOT)]
     env["PYTHONPATH"] = os.pathsep.join(pp)
     if extra_env:
-        env.update(extra_env)
+        for k, v in extra_env.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        if "ONEAPI_DEVICE_SELECTOR" in extra_env:
+            ze = extra_env.get("ZE_AFFINITY_MASK")
+            if ze is None or str(ze).strip() == "":
+                env.pop("ZE_AFFINITY_MASK", None)
         if "CUDA_VISIBLE_DEVICES" in extra_env and (shutil.which("hipcc") is not None or Path("/opt/rocm").is_dir()):
             env["HIP_VISIBLE_DEVICES"] = str(extra_env["CUDA_VISIBLE_DEVICES"])
             env.pop("ROCR_VISIBLE_DEVICES", None)

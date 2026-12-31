@@ -311,6 +311,95 @@ def _detect_apple_mps() -> dict[str, Any] | None:
     }
 
 
+_XPU_PROBE_SCRIPT = "\n".join([
+    "import json, torch",
+    "n = torch.xpu.device_count()",
+    "out = []",
+    "for i in range(n):",
+    "    p = torch.xpu.get_device_properties(i)",
+    "    total_b = int(getattr(p, 'total_memory', 0))",
+    "    free_b = None",
+    "    try:",
+    "        free_b, tb = torch.xpu.mem_get_info(i)",
+    "        total_b = int(tb)",
+    "    except Exception:",
+    "        pass",
+    "    name = getattr(p, 'name', None) or torch.xpu.get_device_name(i)",
+    "    out.append({",
+    "        'id': str(i),",
+    "        'name': str(name),",
+    "        'vram_total_bytes': total_b,",
+    "        'vram_free_bytes': (int(free_b) if free_b is not None else None),",
+    "        'local_mem_size': int(getattr(p, 'local_mem_size', 0)),",
+    "        'sub_group_sizes': [int(x) for x in getattr(p, 'sub_group_sizes', [])],",
+    "        'gpu_eu_count': int(getattr(p, 'gpu_eu_count', 0)),",
+    "        'is_integrated_gpu': bool(getattr(p, 'is_integrated_gpu', False)),",
+    "    })",
+    "print(json.dumps(out))",
+])
+
+
+def _xpu_build_present() -> bool:
+    try:
+        from fitq.convert.runtime import accel
+
+        return accel.is_xpu_build()
+    except Exception:
+        return False
+
+
+def _run_xpu_probe_child() -> list[dict[str, Any]]:
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", _XPU_PROBE_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    text = (r.stdout or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text.splitlines()[-1])
+    except (ValueError, TypeError, IndexError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [d for d in data if isinstance(d, dict)]
+
+
+def _query_xpu_gpus() -> list[dict[str, Any]]:
+    """Query Intel XPU GPUs in an isolated child process so the parent stays Level-Zero zero-init."""
+    if not _xpu_build_present():
+        return []
+    gpus: list[dict[str, Any]] = []
+    for i, g in enumerate(_run_xpu_probe_child()):
+        total_b = g.get("vram_total_bytes")
+        free_b = g.get("vram_free_bytes")
+        total_g = round(int(total_b) / float(1 << 30), 2) if total_b else None
+        free_g = round(int(free_b) / float(1 << 30), 2) if free_b is not None else total_g
+        local_b = int(g.get("local_mem_size") or 0)
+        gpus.append({
+            "id": str(g.get("id") if g.get("id") is not None else i),
+            "name": str(g.get("name") or "Intel XPU"),
+            "vram_total_gib": total_g,
+            "vram_free_gib": free_g,
+            "local_mem_size": round(local_b / 1024.0, 1),
+            "local_mem_size_bytes": local_b,
+            "sub_group_sizes": [int(x) for x in (g.get("sub_group_sizes") or [])],
+            "gpu_eu_count": int(g.get("gpu_eu_count") or 0),
+            "unified_memory": bool(g.get("is_integrated_gpu", False)),
+            "compute_capability": None,
+            "fp64_tier": "cpu_prefetch",
+            "is_low_fp64": True,
+        })
+    return gpus
+
+
 def _find_compiler(name: str) -> str | None:
     found = shutil.which(name)
     if found:
@@ -331,6 +420,10 @@ def _find_compiler(name: str) -> str | None:
                     cand = Path(ch) / "bin" / name
                     if cand.is_file():
                         return str(cand)
+    if name == "icpx":
+        cand = Path("/opt/intel/oneapi/compiler/latest/bin/icpx")
+        if cand.is_file():
+            return str(cand)
     return None
 
 
@@ -345,14 +438,16 @@ def _has_metal_compiler() -> bool:
 
 
 def detect_best_device(*, probe: dict[str, Any] | None = None) -> str:
-    """Auto-detect the best available compute device (``cuda`` -> ``mps`` -> ``cpu``)."""
+    """Auto-detect the best available compute device (``cuda`` -> ``xpu`` -> ``mps`` -> ``cpu``)."""
     info = probe if probe is not None else probe_hardware()
     rec = info.get("recommended_device")
-    if isinstance(rec, str) and rec in ("cuda", "mps", "cpu"):
+    if isinstance(rec, str) and rec in ("cuda", "xpu", "mps", "cpu"):
         return rec
     backend = str(info.get("backend") or "cpu")
     if backend in ("cuda", "rocm") and int(info.get("gpu_count") or 0) > 0:
         return "cuda"
+    if backend == "xpu" and int(info.get("gpu_count") or 0) > 0:
+        return "xpu"
     if backend == "mps":
         return "mps"
     return "cpu"
@@ -363,6 +458,7 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
     rocm_gpus = _query_rocm_gpus()
     cuda_gpus = [] if rocm_gpus else _query_nvidia_smi_detailed()
     mps_gpu = None if (rocm_gpus or cuda_gpus) else _detect_apple_mps()
+    xpu_gpus = [] if (rocm_gpus or cuda_gpus or mps_gpu is not None) else _query_xpu_gpus()
 
     if rocm_gpus:
         backend = "rocm"
@@ -373,6 +469,9 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
     elif mps_gpu is not None:
         backend = "mps"
         gpus = [mps_gpu]
+    elif xpu_gpus:
+        backend = "xpu"
+        gpus = xpu_gpus
     else:
         backend = "cpu"
         gpus = []
@@ -402,6 +501,7 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
     torch_ver: str | None = None
     torch_cuda_build: str | None = None
     torch_cuda_available: bool = False
+    torch_xpu_build: str | None = None
     if _module_present("torch"):
         try:
             import torch
@@ -409,10 +509,12 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
             torch_ver = str(getattr(torch, "__version__", "")) or None
             torch_cuda_build = getattr(getattr(torch, "version", None), "cuda", None)
             torch_cuda_available = bool(torch.cuda.is_available())
+            torch_xpu_build = getattr(getattr(torch, "version", None), "xpu", None)
         except Exception:
             torch_ver = None
             torch_cuda_build = None
             torch_cuda_available = False
+            torch_xpu_build = None
 
     warnings: list[str] = []
     if backend == "cuda" and gpus:
@@ -442,6 +544,15 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
         rec_dev = "cuda"
     elif backend == "mps":
         rec_dev = "mps"
+    elif backend == "xpu" and gpus:
+        if torch_ver is None:
+            rec_dev = "cpu"
+            warnings.append(
+                "Intel XPU GPU detected, but PyTorch is not installed (cannot run --device xpu). "
+                "Install Intel XPU PyTorch from https://download.pytorch.org/whl/xpu."
+            )
+        else:
+            rec_dev = "xpu"
     else:
         rec_dev = "cpu"
 
@@ -477,11 +588,13 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
             "fast_gdn": triton and fast_gdn_requested(),
             "torch": torch_ver,
             "torch_cuda": torch_cuda_available,
+            "torch_xpu": bool(torch_xpu_build) and backend == "xpu" and bool(gpus),
         },
         "compilers": {
             "nvcc": _find_compiler("nvcc"),
             "hipcc": _find_compiler("hipcc"),
             "metal": _has_metal_compiler(),
+            "sycl_compiler": _find_compiler("icpx"),
         },
         "warnings": warnings,
     }
@@ -496,6 +609,8 @@ def _fp64_label(tier: str) -> str:
         return "Apple Silicon unified memory (MPS)"
     if tier == "rocm":
         return "AMD ROCm"
+    if tier == "cpu_prefetch":
+        return "Intel XPU (FP64 CPU-BLAS prefetch)"
     if tier == "cpu":
         return "CPU only"
     return tier
@@ -518,7 +633,9 @@ def format_probe_table(info: dict[str, Any]) -> str:
             cc = f"sm_{g['compute_capability'].replace('.', '')}" if g.get("compute_capability") and "." in str(g["compute_capability"]) else str(g.get("compute_capability") or "")
             cc_s = f" · {cc}" if cc else ""
             uni_s = ", unified" if g.get("unified_memory") else ""
-            lines.append(f"    [{g['id']}] {g['name']} ({v_free}/{v_tot} GiB free{uni_s}{cc_s} · {g['fp64_tier']})")
+            slm = g.get("local_mem_size")
+            slm_s = f" · SLM {float(slm):g} KiB" if isinstance(slm, (int, float)) else ""
+            lines.append(f"    [{g['id']}] {g['name']} ({v_free}/{v_tot} GiB free{uni_s}{cc_s}{slm_s} · {g['fp64_tier']})")
     else:
         lines.append(f"  {'GPUs:':20s} none detected (CPU fallback)")
 
@@ -544,6 +661,7 @@ def format_probe_table(info: dict[str, Any]) -> str:
         f"nvcc={'yes' if comp.get('nvcc') else 'no'}",
         f"hipcc={'yes' if comp.get('hipcc') else 'no'}",
         f"metal={'yes' if comp.get('metal') else 'no'}",
+        f"sycl_compiler={'yes' if comp.get('sycl_compiler') else 'no'}",
     ]
     lines.extend([
         f"  {'CPU cores:':20s} {info.get('cpu_count', '?')}",

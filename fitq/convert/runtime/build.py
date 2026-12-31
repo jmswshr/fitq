@@ -110,9 +110,21 @@ def kernel_entry(name: str) -> tuple:
 
 def runtime_kernels() -> list[str]:
     """Names of KERNELS supported on the active backend (filters CUDA-only kernels on HIP)."""
+    if is_xpu():
+        return ["fitq2_enc"]
     if is_hip():
         return [n for n in KERNELS if n not in CUDA_ONLY_KERNELS]
     return list(KERNELS)
+
+
+def is_xpu() -> bool:
+    """True on a PyTorch Intel XPU build (no Level Zero initialization)."""
+    try:
+        from fitq.convert.runtime import accel
+
+        return accel.is_xpu_build()
+    except Exception:
+        return False
 
 
 def arch_kernels(arch: tuple) -> list:
@@ -146,6 +158,10 @@ def sources() -> dict:
     out = {n: kernel_sha(n) for n in KERNELS}
     if torch.cuda.is_available():
         out.update({n: kernel_sha(n) for n in arch_kernels(device_arch())})
+    if is_xpu():
+        from fitq.convert.enc import sycl
+
+        out.update(sycl.sycl_sources())
     return out
 
 
@@ -417,6 +433,14 @@ def _key_lock(name: str, arch: tuple) -> threading.Lock:
 
 def is_built(name: str, arch: tuple | None = None) -> bool:
     """Return True when extension ``name`` already has a matching ``.so`` and ``BUILT.json`` on disk."""
+    if is_xpu():
+        from fitq.convert.enc import sycl
+
+        if name not in sycl.SYCL_KERNELS:
+            return False
+        mod, _, _ = sycl.SYCL_KERNELS[name]
+        bdir = sycl.build_dir(name)
+        return (bdir / f"{mod}.so").is_file() and sycl._stamp_matches(bdir / sycl.STAMP)
     dev = device_arch() if arch is None else tuple(arch)
     suffix = arch_suffix(dev)
     mod = f"{name}_{suffix}" if suffix else name
@@ -439,6 +463,18 @@ def prebuild_missing(
     log=None,
 ) -> list[str]:
     """Compile any missing CUDA/HIP extensions in parallel subprocesses (no-op when cache is warm)."""
+    if is_xpu():
+        from fitq.convert.enc import sycl
+
+        target_arch = device_arch() if arch is None else tuple(arch)
+        todo = [n for n in missing_kernels(names, target_arch) if n in sycl.SYCL_KERNELS]
+        if not todo:
+            return []
+        if log is not None:
+            log(f"sycl extensions: prebuilding {len(todo)} missing kernel(s) ({', '.join(todo)})")
+        for n in todo:
+            sycl.load_sycl(n)
+        return todo
     target_arch = device_arch() if arch is None else tuple(arch)
     todo = missing_kernels(names, target_arch)
     if not todo:
@@ -450,8 +486,9 @@ def prebuild_missing(
 
     def _build_one(kname: str) -> str:
         cmd = [sys.executable, "-m", "fitq.convert.runtime.build", "--arch", arch_arg, "--only", kname]
-        env = dict(os.environ)
-        env["CUDA_VISIBLE_DEVICES"] = ""
+        from fitq.convert.runtime.subprocess_orch import hide_gpus_env, subprocess_env
+
+        env = subprocess_env(hide_gpus_env())
         if is_hip():
             env["FITQ_ROCM_ARCH"] = rocm_arch()
         else:
@@ -482,6 +519,28 @@ def start_background_prebuild(dev: torch.device | str | None, *, log=None) -> th
     if dev is None:
         return None
     dev_t = torch.device(dev)
+    if dev_t.type == "xpu":
+        if not is_xpu():
+            return None
+        if not missing_kernels(arch=(8, 0)):
+            return None
+
+        def _runner_xpu() -> None:
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-m", "fitq.convert.enc.sycl.build"],
+                    capture_output=True, text=True,
+                )
+                if res.returncode != 0 and log is not None:
+                    detail = (res.stderr or res.stdout or "").strip()[-400:]
+                    log(f"sycl extensions: background prebuild failed (rc={res.returncode}): {detail}")
+            except Exception as exc:
+                if log is not None:
+                    log(f"sycl extensions: background prebuild warning ({exc}); workers will retry on demand")
+
+        t = threading.Thread(target=_runner_xpu, name="fitq-sycl-prewarm", daemon=True)
+        t.start()
+        return t
     if dev_t.type != "cuda" or not torch.cuda.is_available():
         return None
     arch = torch.cuda.get_device_capability(dev_t)
@@ -615,6 +674,16 @@ def main(argv=None):
     ap.add_argument("--only", nargs="+", default=None, help="build only the named kernel extension(s)")
     ap.add_argument("--jobs", type=int, default=None, help="parallel extension builds (default: up to 4)")
     a = ap.parse_args(argv)
+    if is_xpu():
+        from fitq.convert.enc import sycl
+        from fitq.convert.enc.sycl import build as sycl_build
+
+        names = list(a.only) if a.only else list(runtime_kernels())
+        names = [n for n in names if n in sycl.SYCL_KERNELS]
+        sargv: list[str] = []
+        for n in names:
+            sargv.extend(["--kernel", n])
+        return sycl_build.main(sargv)
     if a.arch is None:
         archs = [device_arch()]
     elif a.arch == "all":

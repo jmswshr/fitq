@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 
 import torch
+from fitq.convert.runtime import accel
 from fitq.convert.runner import release_pinned_host_cache
 
 PIECE = 4 << 20       # bytes per pread / pwrite call
@@ -455,16 +456,18 @@ def read_file(path, scratch: list) -> memoryview:
 
 
 def _cuda(dev) -> bool:
-    return torch.device(dev).type == "cuda"
+    return accel.is_gpu_device(dev)
 
 
-def _copy_stream(dev) -> torch.cuda.Stream:
+def _copy_stream(dev):
     """one copy stream per card per process (reused by every reader / writer)"""
     d = torch.device(dev)
-    i = d.index if d.index is not None else torch.cuda.current_device()
-    s = _STREAMS.get(i)
+    mod = accel.gpu_mod(d)
+    i = d.index if d.index is not None else int(mod.current_device())
+    key = (d.type, i)
+    s = _STREAMS.get(key)
     if s is None:
-        s = _STREAMS[i] = torch.cuda.Stream(torch.device("cuda", i))
+        s = _STREAMS[key] = accel.Stream(device=torch.device(d.type, i))
     return s
 
 
@@ -636,11 +639,11 @@ class RowReader:
                 self.carry.transfer(buf, x, writing=False)
                 return i0, i1, buf, None, x, None
             cs = _copy_stream(self.dev)
-            cs.wait_stream(torch.cuda.current_stream(self.dev))
-            with torch.cuda.stream(cs):
+            cs.wait_stream(accel.current_stream(self.dev))
+            with accel.stream(cs):
                 self.carry.transfer(buf, x, writing=False)
             x.record_stream(cs)
-            ev = torch.cuda.Event()
+            ev = accel.Event()
             ev.record(cs)
             return i0, i1, buf, None, x, ev
         eff_rowb = s_eff * self._tok_bytes
@@ -650,16 +653,16 @@ class RowReader:
             return i0, i1, buf, h, h.clone(), None
         if _IS_HIP:
             x = h.to(self.dev)
-            torch.cuda.current_stream(self.dev).synchronize()
+            accel.current_stream(self.dev).synchronize()
             return i0, i1, buf, h, x, None
-        cur = torch.cuda.current_stream(self.dev)
+        cur = accel.current_stream(self.dev)
         cs = _copy_stream(self.dev)
         x = torch.empty(h.shape, dtype=self.dtype, device=self.dev)   # allocated on the compute stream
         cs.wait_stream(cur)                                           # its memory's earlier users are done
-        with torch.cuda.stream(cs):
+        with accel.stream(cs):
             x.copy_(h, non_blocking=True)
         x.record_stream(cs)
-        ev = torch.cuda.Event()
+        ev = accel.Event()
         ev.record(cs)
         return i0, i1, buf, h, x, ev
 
@@ -673,7 +676,7 @@ class RowReader:
             nxt = self._next()        # the next batch's copy runs while this one is computed
             i0, i1, buf, h, x, ev = cur
             if ev is not None:
-                torch.cuda.current_stream(self.dev).wait_event(ev)
+                accel.current_stream(self.dev).wait_event(ev)
             yield i0, i1, x, h
             if ev is not None:
                 ev.synchronize()      # its copy is done before the buffer is refilled
@@ -926,20 +929,20 @@ class RowWriter:
             raise RuntimeError("RowWriter: the writer thread failed") from self.err
         h = None if self.compact else buf[:n].view(self.dtype).view(y.shape)
         ev = None
-        if y.is_cuda and y.dtype == self.dtype and not _IS_HIP:
+        if accel.is_gpu_tensor(y) and y.dtype == self.dtype and not _IS_HIP:
             cs = _copy_stream(y.device)
-            cs.wait_stream(torch.cuda.current_stream(y.device))
-            with torch.cuda.stream(cs):
+            cs.wait_stream(accel.current_stream(y.device))
+            with accel.stream(cs):
                 if self.compact:
                     self.carry.transfer(buf, y, writing=True)
                 else:
                     h.copy_(y, non_blocking=True)
             y.record_stream(cs)
-            ev = torch.cuda.Event()
+            ev = accel.Event()
             ev.record(cs)
         else:
-            if y.is_cuda:
-                torch.cuda.current_stream(y.device).synchronize()
+            if accel.is_gpu_tensor(y):
+                accel.current_stream(y.device).synchronize()
             if self.compact:
                 self.carry.transfer(buf, y.cpu().to(self.dtype), writing=True)
             else:
@@ -1095,15 +1098,15 @@ def calls_on(calls, dev):
             return c, None, None
         if _IS_HIP:
             out = tuple(None if t is None else t.to(dev) for t in c)
-            torch.cuda.current_stream(dev).synchronize()
+            accel.current_stream(dev).synchronize()
             return out, None, None
-        cur, cs = torch.cuda.current_stream(dev), _copy_stream(dev)
-        with torch.cuda.stream(cs):
+        cur, cs = accel.current_stream(dev), _copy_stream(dev)
+        with accel.stream(cs):
             out = [None if t is None else torch.empty_like(t, device=dev) for t in c]   # allocated on cs: no wait on cur
             for o, t in zip(out, c):
                 if o is not None:
                     o.copy_(t, non_blocking=True)
-        ev = torch.cuda.Event()
+        ev = accel.Event()
         ev.record(cs)
         return tuple(out), ev, slot
 
@@ -1115,7 +1118,7 @@ def calls_on(calls, dev):
             nxt = h2d()
             c, ev, slot = cur
             if ev is not None:
-                cur_s = torch.cuda.current_stream(dev)
+                cur_s = accel.current_stream(dev)
                 cur_s.wait_event(ev)
                 for t in c:
                     if t is not None:
@@ -1157,7 +1160,7 @@ def _cuda_mem_budget(dev: torch.device) -> tuple[int, int]:
 
     try:
         free_b, total_b = _cap_mem_get_info(dev)
-        cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        cached_free = max(0, int(accel.memory_reserved(dev)) - int(accel.memory_allocated(dev)))
         return int(free_b) + cached_free, int(total_b)
     except Exception:
         return 0, 0
@@ -1205,7 +1208,7 @@ class DeviceCallCache:
     ):
         self.dev = torch.device(dev)
         env_on = os.environ.get("FITQ_CALL_CACHE", "1").strip().lower() not in ("0", "false", "off", "no")
-        self.enabled = bool(self.dev.type == "cuda" and env_on and (True if enabled is None else enabled))
+        self.enabled = bool(accel.is_gpu_device(self.dev) and env_on and (True if enabled is None else enabled))
         self._min_free_bytes = None if min_free_bytes is None else max(0, int(min_free_bytes))
         self._max_cache_bytes = None if max_cache_bytes is None else max(0, int(max_cache_bytes))
         self._items: list[tuple] = []

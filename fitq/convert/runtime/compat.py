@@ -21,6 +21,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
+from fitq.convert.runtime import accel
 
 if TYPE_CHECKING:
     import torch
@@ -242,11 +243,27 @@ def is_unified_memory_device(dev=None) -> bool:
 
 
 def max_smem_optin(dev=None) -> int:
-    """Return the CUDA device's opt-in dynamic shared memory limit per block (bytes).
+    """Return the device's opt-in dynamic shared memory / SLM limit per block (bytes).
 
-    Uses ``torch.cuda.get_device_properties(dev).shared_memory_per_block_optin`` on PyTorch >= 2.7,
-    and falls back to an architecture-aware lookup by compute capability on PyTorch < 2.7.
+    On Intel XPU, returns ``local_mem_size``. On CUDA, uses
+    ``shared_memory_per_block_optin`` on PyTorch >= 2.7 and falls back to an architecture-aware
+    lookup by compute capability on PyTorch < 2.7.
     """
+    if dev is None:
+        if accel.gpu_device_type() == "xpu":
+            idx = int(torch.xpu.current_device())
+            props = torch.xpu.get_device_properties(idx)
+            return int(getattr(props, "local_mem_size", 0))
+    elif isinstance(dev, int):
+        if accel.is_xpu_build() and not torch.cuda.is_available():
+            props = torch.xpu.get_device_properties(int(dev))
+            return int(getattr(props, "local_mem_size", 0))
+    else:
+        d0 = torch.device(dev)
+        if d0.type == "xpu":
+            idx = int(torch.xpu.current_device()) if d0.index is None else int(d0.index)
+            props = torch.xpu.get_device_properties(idx)
+            return int(getattr(props, "local_mem_size", 0))
     d = torch.cuda.current_device() if dev is None else dev
     props = torch.cuda.get_device_properties(d)
     if getattr(torch.version, "hip", None):
@@ -302,6 +319,17 @@ def disable_matmul_tf32() -> None:
         torch.backends.cuda.matmul.allow_tf32 = False
 
 
+def _cuda_fp32_available() -> bool:
+    try:
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _fp32_noop_record() -> dict[str, str]:
+    return {"cuda.matmul": "ieee", "cudnn.conv": "ieee", "cudnn.rnn": "ieee"}
+
+
 def set_ieee_fp32(set_: bool = True) -> dict[str, str]:
     """Set (if ``set_``) and read IEEE FP32 precision state (TF32 off everywhere).
 
@@ -309,6 +337,8 @@ def set_ieee_fp32(set_: bool = True) -> dict[str, str]:
     to ``allow_tf32`` on PyTorch < 2.9. Always returns ``{"cuda.matmul", "cudnn.conv", "cudnn.rnn"}``
     mapped to ``"ieee"`` (or the live non-IEEE setting).
     """
+    if not _cuda_fp32_available():
+        return _fp32_noop_record()
     if _has_fp32_precision_api():
         mods = _fp32_mods()
         if set_:
@@ -325,6 +355,8 @@ def set_ieee_fp32(set_: bool = True) -> dict[str, str]:
 
 def save_fp32_state() -> dict[str, object]:
     """Capture current cuBLAS/cuDNN FP32 precision settings using the active PyTorch API."""
+    if not _cuda_fp32_available():
+        return {"_api": "noop"}
     if _has_fp32_precision_api():
         return {"_api": "fp32_precision", **{n: m.fp32_precision for n, m in _fp32_mods()}}
     return {
@@ -337,6 +369,8 @@ def save_fp32_state() -> dict[str, object]:
 def set_tf32_fp32() -> dict[str, object]:
     """Enable TF32 for FP32 GEMMs/convs using the active PyTorch API; return saved state for restore."""
     saved = save_fp32_state()
+    if saved.get("_api") == "noop":
+        return saved
     if getattr(torch.version, "hip", None):
         return saved
     if saved["_api"] == "fp32_precision":
@@ -350,6 +384,8 @@ def set_tf32_fp32() -> dict[str, object]:
 
 def restore_fp32_state(saved: dict[str, object]) -> None:
     """Restore cuBLAS/cuDNN FP32 precision settings captured by ``save_fp32_state()``."""
+    if saved.get("_api") == "noop":
+        return
     if saved.get("_api") == "fp32_precision":
         for n, m in _fp32_mods():
             m.fp32_precision = saved[n]
@@ -393,10 +429,31 @@ def triton_cuda_arch_ok(dev=None) -> bool:
 
     Triton 3.3+ dropped Volta (sm_70) codegen and rejects ``tl.bfloat16`` on pre-Ampere CUDA GPUs.
     """
+    if dev is not None and not isinstance(dev, int):
+        try:
+            if torch.device(dev).type == "xpu":
+                return _triton_intel_backend_ok()
+        except Exception:
+            pass
+    elif dev is None or isinstance(dev, int):
+        try:
+            if accel.gpu_device_type() == "xpu":
+                return _triton_intel_backend_ok()
+        except Exception:
+            pass
     if getattr(torch.version, "hip", None):
         return True
     try:
         return _cuda_device_capability(dev)[0] >= 8
+    except Exception:
+        return False
+
+
+def _triton_intel_backend_ok() -> bool:
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("triton.backends.intel") is not None
     except Exception:
         return False
 
@@ -409,6 +466,8 @@ def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     ``torch.mm(a.float(), b.float())`` on PyTorch < 2.8 (or pre-Ampere / non-CUDA / non-half inputs).
     """
     global _MM_OUT_DTYPE_OK
+    if getattr(a, "is_xpu", False) or getattr(b, "is_xpu", False):
+        return torch.mm(a.float(), b.float())
     if a.dtype == torch.float32 and b.dtype == torch.float32:
         return torch.mm(a, b)
     if (
@@ -435,6 +494,8 @@ def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     ``torch.bmm(a.float(), b.float())`` on PyTorch < 2.8 (or pre-Ampere / non-CUDA / non-half inputs).
     """
     global _BMM_OUT_DTYPE_OK
+    if getattr(a, "is_xpu", False) or getattr(b, "is_xpu", False):
+        return torch.bmm(a.float(), b.float())
     if a.dtype == torch.float32 and b.dtype == torch.float32:
         return torch.bmm(a, b)
     if (
@@ -495,7 +556,7 @@ def unified_available_bytes() -> int | None:
 
 
 def mem_get_info(dev=None) -> tuple[int, int]:
-    """torch.cuda.mem_get_info, honouring unified-memory ``MemAvailable`` and per-process memory-fraction caps.
+    """Accelerator mem_get_info, honouring unified-memory ``MemAvailable`` and per-process memory-fraction caps.
 
     On unified-memory CUDA GPUs (such as NVIDIA GB10 / DGX Spark), ``torch.cuda.mem_get_info`` excludes
     reclaimable Linux page cache (often reporting only a few GiB free when >100 GiB is actually available).
@@ -507,20 +568,26 @@ def mem_get_info(dev=None) -> tuple[int, int]:
     On ROCm ``free`` is also capped by the card's free VRAM from ``amdgpu`` sysfs (see ``_amdgpu_card_free``).
     """
     if dev is None:
-        d = torch.device("cuda", torch.cuda.current_device())
+        if accel.gpu_device_type() == "xpu":
+            d = torch.device("xpu", int(accel.current_device()))
+        else:
+            d = torch.device("cuda", torch.cuda.current_device())
     elif isinstance(dev, int):
-        d = torch.device("cuda", dev)
+        if accel.gpu_device_type() == "xpu":
+            d = torch.device("xpu", int(dev))
+        else:
+            d = torch.device("cuda", int(dev))
     else:
         d = torch.device(dev)
-        if d.type == "cuda" and d.index is None:
-            d = torch.device("cuda", torch.cuda.current_device())
+        if d.type in ("cuda", "xpu") and d.index is None:
+            d = torch.device(d.type, int(accel.gpu_mod(d).current_device()))
     if is_unified_memory_device(d):
         cuda_free, cuda_total = 0, 0
         try:
-            cuda_free, cuda_total = torch.cuda.mem_get_info(d)
+            cuda_free, cuda_total = accel.mem_get_info(d)
         except Exception:
             try:
-                cuda_total = int(torch.cuda.get_device_properties(d).total_memory)
+                cuda_total = int(accel.get_device_properties(d).total_memory)
             except Exception:
                 cuda_total = 0
         host_tot: int | None = None
@@ -540,16 +607,15 @@ def mem_get_info(dev=None) -> tuple[int, int]:
         else:
             free = int(cuda_free)
     else:
-        free, total = torch.cuda.mem_get_info(d)
+        free, total = accel.mem_get_info(d)
         card_free = _amdgpu_card_free(d, hip_total=total)
         if card_free is not None:
             free = min(free, card_free)
     try:
-        frac = float(torch.cuda.get_per_process_memory_fraction(d))
+        frac = float(accel.get_per_process_memory_fraction(d))
     except (AttributeError, AssertionError, RuntimeError, TypeError):
         frac = 1.0
     if not (0.0 < frac < 1.0):
         return int(free), int(total)
     cap = int(total * frac)
-    return int(max(0, min(free, cap - torch.cuda.memory_reserved(d)))), cap
-
+    return int(max(0, min(free, cap - accel.memory_reserved(d)))), cap
