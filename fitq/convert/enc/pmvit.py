@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
 from fitq.convert.enc import metal as _metal
+from fitq.convert.enc import sycl as _sycl
 from fitq.convert.runtime.build import load
 from fitq.convert.runtime.compat import max_smem_optin
 
@@ -64,6 +65,13 @@ def _use_metal_backend(dev: torch.device | None = None) -> bool:
     return (not torch.cuda.is_available()) and _metal.is_mps_available()
 
 
+def _use_sycl_backend(dev: torch.device | None = None) -> bool:
+    """True when encoding should dispatch to the Intel XPU SYCL backend."""
+    if dev is not None:
+        return dev.type == "xpu"
+    return (not torch.cuda.is_available()) and _sycl.is_xpu_available()
+
+
 _cpu_tiles_on_metal = False
 
 
@@ -74,15 +82,20 @@ def encode_cpu_tiles_on_metal(enabled: bool) -> None:
 
 
 def _load_enc(name: str, dev: torch.device | None = None):
-    """Load encoder extension ``name`` for CUDA/ROCm or Apple Silicon Metal based on tensor/host device."""
+    """Load encoder extension ``name`` for CUDA/ROCm, Apple Silicon Metal, or Intel XPU based on device."""
+    if _use_sycl_backend(dev):
+        return _sycl.load_sycl(name)
     if _use_metal_backend(dev):
         return _metal.load_metal(name)
     return load(name)
 
 
 def _check_fitq2_ref_smem(dev: torch.device | int | None, code_name: str = "fitq2_enc") -> None:
-    """Hard-refuse launching fitq2_viterbi.cu (93,248 B dynamic SMEM) if the device limit is too small."""
-    limit = max_smem_optin(dev)
+    """Hard-refuse launching fitq2_enc (93,248 B workgroup SMEM) if the device limit is too small."""
+    if dev is not None and not isinstance(dev, int) and torch.device(dev).type == "xpu":
+        limit = _sycl.max_smem_bytes(dev)
+    else:
+        limit = max_smem_optin(dev)
     if limit < FITQ2_REF_SMEM_BYTES:
         raise RuntimeError(
             f"{code_name}: reference FITQ 2.0 encoder (fitq2_enc) requires {FITQ2_REF_SMEM_BYTES} B "
@@ -105,6 +118,7 @@ def clear_workspaces() -> int:
             ext.clear_workspace()
             cleared += 1
     cleared += _metal.clear_workspaces()
+    cleared += _sycl.clear_workspaces()
     return cleared
 
 
@@ -463,6 +477,8 @@ class PMCode:
         K = self.keep if K is None else int(K)
         if _use_metal_backend(device):
             return "fitq2_metal"
+        if _use_sycl_backend(device):
+            return "fitq2_xpu"
         if self.kernel == "generic" or not (1 <= K <= 2048):
             return "fitq2_ref"
         return "fitq2_fused"
@@ -712,6 +728,30 @@ class PMCode:
                 float(self.centre),
                 float(self.unit),
             )
+        elif getattr(X, "is_xpu", False):
+            smem_cache = getattr(self, "_fitq2_xpu_smem_ok_cache", None)
+            if smem_cache is None:
+                smem_cache = {}
+                self._fitq2_xpu_smem_ok_cache = smem_cache
+            smem_key = X.device
+            if not smem_cache.get(smem_key):
+                _check_fitq2_ref_smem(X.device, self.name)
+                smem_cache[smem_key] = True
+            st, status = _load_enc("fitq2_enc", X.device).encode_tiles(
+                X.float().contiguous(),
+                int(K_eff),
+                int(self.starts),
+                mode_id,
+                int(self.V),
+                int(self.L),
+                int(self.kS_c),
+                int(self.f_bits),
+                int(self.sc),
+                int(self.delta),
+                int(f2["max_c"]),
+                float(self.centre),
+                float(self.unit),
+            )
         elif X.is_cuda:
             ext_name = self._fitq2_fused_ext(K_eff, n) or "fitq2_enc"
             smem_cache = getattr(self, "_fitq2_smem_ok_cache", None)
@@ -745,7 +785,10 @@ class PMCode:
                 float(self.unit),
             )
         else:
-            raise RuntimeError(f"{self.name}: FITQ 2.0 encoder requires a CUDA, ROCm, or Apple Silicon MPS device")
+            raise RuntimeError(
+                f"{self.name}: FITQ 2.0 encoder requires a CUDA, ROCm, or Apple Silicon MPS device, "
+                "or an Intel XPU device"
+            )
         if on_cpu:
             st, status = st.cpu(), status.cpu()
         if ctx is not None:
@@ -756,7 +799,7 @@ class PMCode:
 
     def qbytes(self, st, par0=0):
         f2 = self.fitq2
-        if st.is_cuda or st.is_mps:
+        if st.is_cuda or st.is_mps or getattr(st, "is_xpu", False):
             return _load_enc("fitq2_enc", st.device).decode(
                 st.contiguous(), int(par0), int(f2["mode_id"]), int(self.V),
                 int(self.f_bits), int(self.sc), int(self.delta),
@@ -769,6 +812,13 @@ class PMCode:
         return out
 
     def decode(self, st, par0=0):
+        if (getattr(st, "is_xpu", False) and self.is_fitq2 and self.V in (4, 8, 16)
+                and st.ndim >= 1 and st.shape[-1] > 0):
+            q = _load_enc("fitq2_enc", st.device).decode(
+                st.contiguous(), int(par0), int(self.fitq2["mode_id"]), int(self.V),
+                int(self.f_bits), int(self.sc), int(self.delta),
+            )
+            return (q.float() - self.centre) * self.unit
         if (self.is_fitq2 and self.V in (4, 8, 16) and st.is_cuda and st.ndim >= 1 and st.shape[-1] > 0
                 and self.kernel == "auto"):
             from fitq.convert.runtime.build import cuda_fast_ops
