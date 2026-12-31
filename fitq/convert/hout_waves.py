@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fitq.budget.memory import hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes
-from fitq.convert.runtime.subprocess_orch import compute_row_ranges
+from fitq.convert.runtime.subprocess_orch import compute_row_ranges, gpu0_device
 
 
 def build_hout_waves_plan(
@@ -92,7 +92,7 @@ def build_hout_waves_plan(
             sh_spec = {
                 "gpu": gid, "row_range": f"{r0}:{r1}", "out": str(sdir), "wave": w_idx,
                 "argv": hout_cmd_fn(
-                    model_dir, effective_text_dir, sdir, "cuda:0" if gid is not None else stage_device,
+                    model_dir, effective_text_dir, sdir, gpu0_device() if gid is not None else stage_device,
                     threads, hout_row_chunk, hout_rows, model_settings, offload_argv, extra,
                     width_map=width_map, segment=segment_arg, no_mtp=no_mtp,
                 ),

@@ -74,6 +74,7 @@ from fitq.convert.runtime.subprocess_orch import (
     compute_row_ranges,
     detect_visible_gpus as _detect_visible_gpus,
     free_disk_bytes as _free_disk_bytes,
+    gpu0_device as _gpu0_device,
     gpu_env as _gpu_env,
     has_valid_hout_manifest as _has_valid_hout_manifest,
     is_safe_work_dir as _is_safe_work_dir_to_delete,
@@ -431,7 +432,7 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
     stage_dev = str(plan.get("device") or getattr(a, "device", "auto") or "auto").strip().lower()
     if stage_dev == "auto":
         stage_dev = detect_best_device()
-    needs_cuda = (bool(plan.get("gpus")) or stage_dev.startswith("cuda")) and any(
+    needs_cuda = (bool(plan.get("gpus")) or stage_dev.startswith("cuda") or stage_dev.startswith("xpu")) and any(
         s["name"] in ("convert", "hout", "sensitivity") for s in (plan.get("stages") or [])
     )
     if not needs_cuda or stage_dev == "cpu" or stage_dev.startswith("mps"):
@@ -612,7 +613,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else:
             gpus = parse_gpus(raw_gpus)
         if gpus:
-            stage_device = "cuda:0"
+            stage_device = _gpu0_device()
         elif raw_device == "auto":
             stage_device = detect_best_device()
         else:

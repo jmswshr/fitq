@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from fitq.convert.runtime.subprocess_orch import gpu0_device
 from fitq.budget.fisher_math import (
     DEFAULT_EB_K0,
     DEFAULT_EXPERT_BETA,
@@ -524,7 +525,7 @@ def build_fisher_sensitivity_stages(
                 "gpu": gid,
                 "out": str(sdir),
                 "shard": f"{idx_g}/{n_g}",
-                "argv": _fisher_cmd(sdir, "cuda:0", sh_extra),
+                "argv": _fisher_cmd(sdir, gpu0_device(), sh_extra),
             })
         merge_argv = ["--merge", *shard_dirs, "--out", str(sens_dir)]
         if emit_hout_dir is not None:
@@ -634,7 +635,7 @@ def build_looped_hybrid_sensitivity_stages(
                 "gpu": gid,
                 "out": str(sdir),
                 "shard": f"{idx_g}/{n_g}",
-                "argv": _hybrid_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}"]),
+                "argv": _hybrid_cmd(sdir, gpu0_device(), ["--shard", f"{idx_g}/{n_g}"]),
             })
         sens_stage["multi_gpu"] = {
             "mode": "shard_merge",

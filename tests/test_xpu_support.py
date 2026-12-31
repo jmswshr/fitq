@@ -8,6 +8,7 @@ delegation, and streamio device detection. GPU tests are skipped when no XPU is 
 """
 from __future__ import annotations
 
+import json
 import os
 import types
 
@@ -129,6 +130,23 @@ def test_xpu_env_pinning_hiding_and_parse_gpus(monkeypatch):
     assert orch.detect_visible_gpus() == []
     monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "!level_zero:*")
     assert orch.detect_visible_gpus() == []
+
+
+def test_gpu0_device_zero_init_helper(monkeypatch):
+    assert orch.gpu0_device() == "cuda:0"
+    _fake_xpu_build(monkeypatch, available=True)
+    assert orch.gpu0_device() == "xpu:0"
+
+
+def test_hout_gmm_falls_back_to_per_expert_matmul_on_non_cuda():
+    from fitq.convert.hout import _gmm
+
+    a = torch.randn(4, 8, dtype=torch.bfloat16)
+    b = torch.randn(2, 8, 16, dtype=torch.bfloat16)
+    offs = torch.tensor([2, 4], dtype=torch.int32)
+    out = _gmm(a, b, offs)
+    expected = torch.cat([a[:2] @ b[0], a[2:4] @ b[1]])
+    assert torch.equal(out, expected)
 
 
 def test_detect_visible_gpus_xpu_zero_init_and_ze_affinity(monkeypatch):
@@ -432,6 +450,52 @@ def test_gdn_scoped_matmul_ieee_skips_cuda_backend_on_xpu(monkeypatch):
     monkeypatch.setattr(torch.backends, "cuda", types.SimpleNamespace(matmul=_Boom()))
     with gdn_fast._ScopedMatmulIEEE():
         pass
+
+
+def test_xpu_preflight_uses_icpx_and_sycl_cache(monkeypatch, tmp_path):
+    from fitq.convert.enc import sycl
+    from fitq.convert.runtime import preflight as fq_preflight
+
+    _fake_xpu_build(monkeypatch, available=True)
+    icpx = tmp_path / "icpx"
+    icpx.write_text(
+        "#!/bin/sh\necho 'Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (release 2026.1.1)'\n",
+        encoding="utf-8",
+    )
+    icpx.chmod(0o755)
+    monkeypatch.setattr(sycl, "_icpx_path", lambda: str(icpx))
+    monkeypatch.setattr(
+        cuda_build, "cuda_home",
+        lambda: (_ for _ in ()).throw(AssertionError("CUDA_HOME must not be queried on XPU")),
+    )
+    bdir = tmp_path / "sycl_build"
+    bdir.mkdir()
+    monkeypatch.setattr(sycl, "build_dir", lambda name: bdir)
+
+    assert fq_preflight.needed_cuda_extensions({"fitq_format": "2.0"}, (8, 0)) == ["fitq2_enc"]
+    assert fq_preflight.extensions_cached({"fitq_format": "2.0"}, (8, 0)) is False
+    meta = fq_preflight.check_cuda_preflight(
+        plan={"fitq_format": "2.0"}, selected_arch=None, run_nvcc_probe=True,
+    )
+    assert meta["torch_xpu"] == "2.16.0+xpu"
+    assert meta["nvcc"] is None
+    assert meta["sycl_cached"] is False
+    assert "2026.1.1" in (meta["icpx"] or "")
+
+    (bdir / "fitq2_enc_xpu.so").write_bytes(b"fake")
+    (bdir / sycl.STAMP).write_text(json.dumps(sycl.stamp()), encoding="utf-8")
+    assert fq_preflight.extensions_cached({"fitq_format": "2.0"}, (8, 0)) is True
+    meta2 = fq_preflight.check_cuda_preflight(plan={"fitq_format": "2.0"}, selected_arch=None)
+    assert meta2["sycl_cached"] is True
+
+    meta3 = fq_preflight.collect_toolchain_metadata()
+    assert meta3["torch_xpu"] == "2.16.0+xpu"
+    assert meta3["nvcc"] is None
+    assert meta3["icpx"]
+
+    monkeypatch.setattr(sycl, "_icpx_path", lambda: None)
+    with pytest.raises(RuntimeError, match="icpx"):
+        fq_preflight.check_cuda_preflight(plan={"fitq_format": "2.0"}, selected_arch=None)
 
 
 @pytest.mark.skipif(not XPU_AVAILABLE, reason="requires an Intel XPU device")

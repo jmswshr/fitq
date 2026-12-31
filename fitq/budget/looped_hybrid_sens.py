@@ -687,7 +687,7 @@ def run_looped_qbg_direct(
                             layer_mod = arch.build_layer(l_i, dict(raw))
                             del raw
                             if is_moe:
-                                _set_experts(arch, layer_mod, "grouped_seq" if dev.type == "cuda" else "loop")
+                                _set_experts(arch, layer_mod, "grouped_seq" if accel.is_gpu_device(dev) else "loop")
                             w_maps, managed_params, exp_pidxs, dense_pidxs = _build_or_get_qbg_layer_standins(
                                 layer_mod, l_i, arch.layer_prefix(l_i), units_by_layer.get(l_i, []),
                                 st, standin_cache_cpu, dev, base_seed=seed,

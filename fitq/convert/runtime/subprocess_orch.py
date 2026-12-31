@@ -71,6 +71,11 @@ def _on_xpu() -> bool:
         return False
 
 
+def gpu0_device() -> str:
+    """Zero-init device string for a single-GPU stage: ``xpu:0`` on XPU builds, else ``cuda:0``."""
+    return "xpu:0" if _on_xpu() else "cuda:0"
+
+
 def visible_devices_var() -> str:
     """The variable that decides which GPUs a process sees. On ROCm, HIP lets a non-empty HIP_VISIBLE_DEVICES win
     over CUDA_VISIBLE_DEVICES, so it is the one to read when a wrapper has set it. (An empty HIP_VISIBLE_DEVICES,

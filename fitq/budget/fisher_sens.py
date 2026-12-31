@@ -1097,7 +1097,7 @@ def run_fisher_sensitivity(
                                 if nxt_shx_l != l_i:
                                     shx_prepop.submit(nxt_shx_l, min_fs_total_slots=2)
                             if is_moe:
-                                _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
+                                _set_experts(arch, lmod, "grouped_seq" if accel.is_gpu_device(dev) else "loop")
                             from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                             ex_mod_f, has_fused_ex_f = fused_experts_module(arch, lmod, is_moe)
                             with (
@@ -1176,7 +1176,7 @@ def run_fisher_sensitivity(
                             release_unified_cuda_cache(dev)
                         lmod = prefetcher.build(l_i, prev_l)
                         if is_moe:
-                            _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
+                            _set_experts(arch, lmod, "grouped_seq" if accel.is_gpu_device(dev) else "loop")
                         from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                         ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe)
                         m_dead = dead.layer(f"layer {l_i}", ex_mod)
@@ -1713,13 +1713,13 @@ def _parse_max_host_ram_arg(raw: Any) -> int | None:
 
 def _run_multigpu_cli(a: argparse.Namespace) -> int:
     from fitq.budget.fisher_hout import configure_multigpu_hout
-    from fitq.convert.runtime.subprocess_orch import parse_gpus, run_parallel_shard_merge
+    from fitq.convert.runtime.subprocess_orch import gpu0_device, parse_gpus, run_parallel_shard_merge
 
     max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
     explicit_cr, explicit_sp = _parse_chunk_rows_opt(a.chunk_rows, error_cls=FisherSensitivityError), _parse_act_spill_opt(a.act_spill, error_cls=FisherSensitivityError)
     gpus = parse_gpus(a.gpus, error_cls=FisherSensitivityError)
     if len(gpus) <= 1:
-        dev = "cuda:0" if gpus else a.device
+        dev = gpu0_device() if gpus else a.device
         res = run_fisher_sensitivity(
             a.model, a.text, a.out, device=dev, model_settings=a.model_settings, max_rows=a.max_rows,
             max_tokens=a.max_tokens, n_probes=a.probes, ref_spec=a.ref_spec, multi_specs=a.multi_specs,
@@ -1734,7 +1734,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
 
     out_p, n_g = Path(a.out), len(gpus)
     base_av = [
-        "--model", str(a.model), "--text", str(a.text), "--device", "cuda:0",
+        "--model", str(a.model), "--text", str(a.text), "--device", gpu0_device(),
         "--max-rows", str(a.max_rows), "--max-tokens", str(a.max_tokens), "--probes", str(a.probes),
         "--ref-spec", str(a.ref_spec), "--within-layer-mode", str(a.within_layer_mode),
         "--expert-accum", str(a.expert_accum), "--eb-k0", str(a.eb_k0), "--seed", str(a.seed),

@@ -261,6 +261,8 @@ def needed_cuda_extensions(plan: dict | None, arch: tuple[int, int]) -> list[str
     """Return the CUDA extension names required to execute ``plan`` on ``arch``."""
     from fitq.convert.runtime import build as cuda_build
 
+    if cuda_build.is_xpu():
+        return list(cuda_build.runtime_kernels())
     fmt = str((plan or {}).get("fitq_format") or "1.0")
     if fmt in ("2.0", "2.0-dev"):
         return ["fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"]
@@ -273,6 +275,20 @@ def extensions_cached(plan: dict | None, arch: tuple[int, int]) -> bool:
 
     names = needed_cuda_extensions(plan, arch)
     if not names:
+        return True
+    if cuda_build.is_xpu():
+        from fitq.convert.enc import sycl
+
+        for name in names:
+            if name not in sycl.SYCL_KERNELS:
+                return False
+            try:
+                bdir = sycl.build_dir(name)
+            except Exception:
+                return False
+            mod = sycl.SYCL_KERNELS[name][0]
+            if not ((bdir / f"{mod}.so").is_file() and sycl._stamp_matches(bdir / sycl.STAMP)):
+                return False
         return True
     try:
         suffix = cuda_build.arch_suffix(arch)
@@ -316,20 +332,53 @@ def run_nvcc_header_probe(nvcc_path: str, include_dirs: list[Path], *, timeout_s
 
 
 def collect_toolchain_metadata(*, cuda_home_path: str | None = None) -> dict:
-    """Collect portable toolchain versions (``nvcc``, ``cxx``, ``torch``, ``torch_cuda``, ``numpy``, ``python``)."""
+    """Collect portable toolchain versions (``nvcc``/``icpx``, ``cxx``, ``torch``, ``torch_cuda``, ``torch_xpu``, ``numpy``, ``python``)."""
     hip = False
+    is_xpu = False
     torch_ver: str | None = None
     torch_cuda: str | None = None
     torch_hip: str | None = None
+    torch_xpu: str | None = None
     try:
         import torch as _torch
 
         torch_ver = str(_torch.__version__)
         torch_cuda = getattr(_torch.version, "cuda", None)
         torch_hip = getattr(_torch.version, "hip", None)
+        torch_xpu = getattr(_torch.version, "xpu", None)
         hip = torch_hip is not None
     except ImportError:
         pass
+    try:
+        from fitq.convert.runtime import build as cuda_build
+
+        is_xpu = bool(cuda_build.is_xpu())
+    except Exception:
+        is_xpu = bool(torch_xpu) and torch_cuda is None and torch_hip is None
+    cxx_path = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++")
+    cxx_ver = _probe_compiler_version(cxx_path) if cxx_path else None
+    if is_xpu:
+        icpx_path: str | None = None
+        icpx_ver: str | None = None
+        try:
+            from fitq.convert.enc import sycl
+
+            icpx_path = sycl._icpx_path()
+            if icpx_path:
+                icpx_ver = _probe_compiler_version(icpx_path)
+        except Exception:
+            icpx_path = None
+            icpx_ver = None
+        return {
+            "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "torch": torch_ver,
+            "torch_cuda": torch_cuda,
+            "torch_xpu": torch_xpu,
+            "numpy": str(np.__version__),
+            "nvcc": None,
+            "icpx": icpx_ver or (Path(icpx_path).name if icpx_path else None),
+            "cxx": cxx_ver or (Path(cxx_path).name if cxx_path else None),
+        }
     ch = cuda_home_path
     if ch is None:
         try:
@@ -341,8 +390,6 @@ def collect_toolchain_metadata(*, cuda_home_path: str | None = None) -> dict:
             ch = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or None
     comp_path = _resolve_compiler_path(hip, ch)
     comp_ver = _probe_compiler_version(comp_path) if comp_path else None
-    cxx_path = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++")
-    cxx_ver = _probe_compiler_version(cxx_path) if cxx_path else None
     meta = {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "torch": torch_ver,
@@ -356,6 +403,28 @@ def collect_toolchain_metadata(*, cuda_home_path: str | None = None) -> dict:
     return meta
 
 
+def check_xpu_preflight(
+    *,
+    plan: dict | None = None,
+    selected_arch: tuple[int, int] | None = None,
+) -> dict:
+    """Validate the Intel SYCL toolchain + ``fitq2_enc`` SYCL cache on XPU; return toolchain metadata."""
+    from fitq.convert.enc import sycl
+
+    icpx = sycl._icpx_path()
+    if not icpx:
+        raise RuntimeError(
+            "Intel SYCL compiler 'icpx' not found (install Intel oneAPI DPC++/C++ "
+            "or add icpx to PATH so FITQ SYCL encoders can compile)"
+        )
+    if not os.access(icpx, os.X_OK):
+        raise RuntimeError(f"Intel SYCL compiler {icpx} is not executable")
+    cached = extensions_cached(plan, selected_arch)
+    meta = collect_toolchain_metadata()
+    meta["sycl_cached"] = bool(cached)
+    return meta
+
+
 def check_cuda_preflight(
     *,
     plan: dict | None = None,
@@ -365,6 +434,8 @@ def check_cuda_preflight(
     """Validate CUDA/ROCm compiler + dev headers (+ fast ``nvcc -E`` probe on cold cache); return toolchain metadata."""
     from fitq.convert.runtime import build as cuda_build
 
+    if cuda_build.is_xpu():
+        return check_xpu_preflight(plan=plan, selected_arch=selected_arch)
     hip = cuda_build.is_hip()
     try:
         ch = cuda_build.cuda_home()

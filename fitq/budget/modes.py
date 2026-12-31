@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from fitq.convert.runtime.subprocess_orch import gpu0_device
 from fitq.budget.fisher_math import (
     DEFAULT_EB_K0,
     DEFAULT_EXPERT_BETA,
@@ -863,7 +864,7 @@ def build_personal_calibration_stages(
                 "gpu": gid,
                 "out": str(sdir),
                 "shard": f"{idx_g}/{n_g}",
-                "argv": _pfisher_cmd(sdir, "cuda:0", sh_extra),
+                "argv": _pfisher_cmd(sdir, gpu0_device(), sh_extra),
             })
         merge_argv = ["--merge", *shard_dirs, "--out", str(pers_sens_dir)]
         if emit_pers_hout is not None:
