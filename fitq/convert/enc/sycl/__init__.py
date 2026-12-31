@@ -44,6 +44,8 @@ SYCL_CFLAGS = [
 SYCL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "fitq2_enc": ("fitq2_enc_xpu", "fitq2_viterbi_xpu.sycl", ()),
     "fitq2_v4_fused": ("fitq2_v4_fused_xpu", "fitq2_v4_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+    "fitq2_v8_fused": ("fitq2_v8_fused_xpu", "fitq2_v8_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
+    "fitq2_v16_fused": ("fitq2_v16_fused_xpu", "fitq2_v16_fused_xpu.sycl", ("fitq2_common_xpu.hpp",)),
 }
 
 ALL_SYCL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = SYCL_KERNELS

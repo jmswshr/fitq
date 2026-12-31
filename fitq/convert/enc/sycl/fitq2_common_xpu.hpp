@@ -303,6 +303,10 @@ inline int fitq2_glb_atomic_or_s32(int* p, int v) {
     return glb_atomic(p).fetch_or(v);
 }
 
+inline uint32_t fitq2_glb_atomic_min_u32(uint32_t* p, uint32_t v) {
+    return glb_atomic(p).fetch_min(v);
+}
+
 inline unsigned long long fitq2_glb_atomic_min_u64(unsigned long long* p, unsigned long long v) {
     return static_cast<unsigned long long>(
         glb_atomic(reinterpret_cast<uint64_t*>(p)).fetch_min(static_cast<uint64_t>(v)));
